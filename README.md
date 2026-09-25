@@ -19,7 +19,7 @@ graph TD
 
     %% Nodes
     Dev["👨‍💻 Developers & Gamers"]:::client
-    Traefik["🌐 App Proxy / Load Balancer"]:::proxy
+    Caddy["🌐 Dynamic Reverse Proxy (Caddy Admin API)"]:::proxy
     GameProxy["🎮 Game Proxy (UDP/TCP)"]:::proxy
     
     subgraph controlPlane ["⚙️ Control Plane (FastAPI + Celery)"]
@@ -36,11 +36,11 @@ graph TD
     end
 
     %% Connections
-    Dev -- "HTTP/HTTPS (Web Apps)" --> Traefik
+    Dev -- "HTTP/HTTPS (Web Apps)" --> Caddy
     Dev -- "TCP/UDP (Gaming)" --> GameProxy
     
-    Traefik -- "Proxies Traffic" --> NodeA
-    Traefik -- "Proxies Traffic" --> NodeB
+    Caddy -- "Proxies Traffic" --> NodeA
+    Caddy -- "Proxies Traffic" --> NodeB
     GameProxy -- "Forwards Packets" --> NodeA
     
     NodeA -- "Agent Heartbeats" --> API
