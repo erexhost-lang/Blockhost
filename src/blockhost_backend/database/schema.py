@@ -223,6 +223,7 @@ class DeploymentKind(str, enum.Enum):
     nextjs = "nextjs"
     fastapi = "fastapi"
     static_site = "static_site"
+    xania = "xania"
 
 class SourceType(str, enum.Enum):
     github = "github"

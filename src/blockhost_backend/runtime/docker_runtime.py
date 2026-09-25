@@ -52,8 +52,8 @@ class DeploymentStatus:
 class DockerRuntime:
     """Thin wrapper around the Docker SDK for managing PaaS containers."""
 
-    def __init__(self) -> None:
-        self.client: docker.DockerClient = docker.from_env()
+    def __init__(self, client: Any = None) -> None:
+        self.client = client if client is not None else docker.from_env()
 
     # ---- helpers ---------------------------------------------------------
 
@@ -437,6 +437,29 @@ class DockerRuntime:
                 "if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; "
                 "elif [ -f pyproject.toml ]; then pip install --no-cache-dir .; "
                 "else pip install --no-cache-dir fastapi uvicorn; fi"
+            )
+            start = start_command or f"uvicorn main:app --host 0.0.0.0 --port {port}"
+            dockerfile.write_text(
+                "\n".join([
+                    f"FROM python:{python_version}-slim",
+                    "WORKDIR /app",
+                    "COPY . .",
+                    f"RUN {install}",
+                    f"ENV PORT={port}",
+                    f"EXPOSE {port}",
+                    f"CMD [\"sh\", \"-c\", {self._dockerfile_shell(start)}]",
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            return
+
+        if kind == "xania":
+            python_version = runtime_version or "3.12"
+            install = install_command or (
+                "if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; "
+                "elif [ -f pyproject.toml ]; then pip install --no-cache-dir .; "
+                "else pip install --no-cache-dir xania uvicorn; fi"
             )
             start = start_command or f"uvicorn main:app --host 0.0.0.0 --port {port}"
             dockerfile.write_text(

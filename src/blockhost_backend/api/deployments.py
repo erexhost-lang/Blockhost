@@ -225,6 +225,10 @@ def create_deployment(
     elif payload.deployment_kind == DeploymentKind.fastapi:
         if not start_cmd: start_cmd = "uvicorn main:app --host 0.0.0.0 --port $PORT"
         if not port: port = 8000
+    elif payload.deployment_kind == DeploymentKind.xania:
+        if not start_cmd: start_cmd = "uvicorn main:app --host 0.0.0.0 --port $PORT"
+        if not install_cmd: install_cmd = "pip install --no-cache-dir xania uvicorn"
+        if not port: port = 8000
     elif payload.deployment_kind == DeploymentKind.static_site:
         if not port: port = 80
         
