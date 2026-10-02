@@ -1,0 +1,294 @@
+"""Credit metering tests: pricing math, internal spend API, Paddle credit packs."""
+
+import uuid
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from blockhost_backend.main import app
+from blockhost_backend.database.schema import User
+
+client = TestClient(app)
+
+USER_ID = uuid.uuid4()
+
+
+def _price(pattern="gpt-4o", usd_in="2.50", usd_out="10.00"):
+    from blockhost_backend.database.schema import ModelPrice
+
+    return ModelPrice(
+        model_pattern=pattern,
+        usd_per_mtok_input=Decimal(usd_in),
+        usd_per_mtok_output=Decimal(usd_out),
+        active=True,
+    )
+
+
+def _user(balance=1000):
+    from blockhost_backend.database.schema import User
+
+    user = MagicMock(spec=User)
+    user.id = USER_ID
+    user.blockcoin_balance = balance
+    user.paddle_customer_id = None
+    return user
+
+
+@pytest.fixture
+def mock_db():
+    from blockhost_backend.database.db import get_db
+
+    session = MagicMock(spec=Session)
+
+    def override_get_db():
+        yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    yield session
+    app.dependency_overrides.clear()
+
+
+def _override_internal_auth():
+    from blockhost_backend.api.internal import verify_internal_token
+
+    app.dependency_overrides[verify_internal_token] = lambda: None
+
+
+# --- pure pricing math -------------------------------------------------------
+
+
+def test_price_spend_math():
+    from blockhost_backend.api.credits_internal import price_spend
+
+    price = _price()  # $2.50 in / $10.00 out per Mtok
+    # 100k input + 50k output = $0.25 + $0.50 = $0.75 -> 75 credits
+    assert price_spend(price, 100_000, 50_000) == 75
+    # 1M input tokens alone -> 250 credits
+    assert price_spend(price, 1_000_000, 0) == 250
+    # tiny usage still meters at 1 credit
+    assert price_spend(price, 1, 1) == 1
+
+
+def test_price_spend_cheap_model():
+    from blockhost_backend.api.credits_internal import price_spend
+
+    price = _price(pattern="gpt-4o-mini", usd_in="0.15", usd_out="0.60")
+    assert price_spend(price, 1_000_000, 1_000_000) == 75
+
+
+# --- price lookup ------------------------------------------------------------
+
+
+def test_find_model_price_exact_beats_wildcard(mock_db):
+    from blockhost_backend.api.credits_internal import find_model_price
+
+    exact = _price(pattern="glm-5.3-flash")
+    wildcard = _price(pattern="glm-*")
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = [wildcard, exact]
+    mock_db.execute.return_value = result
+
+    assert find_model_price(mock_db, "glm-5.3-flash") is exact
+    assert find_model_price(mock_db, "glm-9.0") is wildcard
+    assert find_model_price(mock_db, "unknown-model") is None
+
+
+# --- internal spend API -------------------------------------------------------
+
+
+def _spend_body(**overrides):
+    body = {
+        "user_id": str(USER_ID),
+        "model": "gpt-4o",
+        "prompt_tokens": 100_000,
+        "completion_tokens": 50_000,
+        "idempotency_key": "msg-" + uuid.uuid4().hex,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_spend_happy_path(mock_db):
+    from blockhost_backend.database.schema import ProcessedSpendKey, User as UserModel
+
+    _override_internal_auth()
+    user = _user(balance=1000)
+    price = _price()
+
+    def db_get(model, key):
+        if model is ProcessedSpendKey:
+            return None
+        if model is UserModel:
+            return user
+        return None
+
+    mock_db.get.side_effect = db_get
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = [price]
+    mock_db.execute.return_value = result
+
+    resp = client.post("/api/internal/credits/spend", json=_spend_body())
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["charged_credits"] == 75
+    assert data["balance"] == 925
+    assert user.blockcoin_balance == 925
+    assert mock_db.add.call_count == 2  # ledger row + idempotency key
+    mock_db.commit.assert_called()
+
+
+def test_spend_insufficient_balance(mock_db):
+    from blockhost_backend.database.schema import ProcessedSpendKey, User as UserModel
+
+    _override_internal_auth()
+    user = _user(balance=0)
+
+    def db_get(model, key):
+        if model is ProcessedSpendKey:
+            return None
+        if model is UserModel:
+            return user
+        return None
+
+    mock_db.get.side_effect = db_get
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = [_price()]
+    mock_db.execute.return_value = result
+
+    resp = client.post("/api/internal/credits/spend", json=_spend_body())
+    assert resp.status_code == 402
+
+
+def test_spend_idempotent_replay(mock_db):
+    from blockhost_backend.database.schema import ProcessedSpendKey
+
+    _override_internal_auth()
+    replay = MagicMock(spec=ProcessedSpendKey)
+    replay.charged_credits = 75
+    replay.balance_after = 925
+    mock_db.get.return_value = replay
+
+    resp = client.post("/api/internal/credits/spend", json=_spend_body())
+    assert resp.status_code == 200
+    assert resp.json() == {"balance": 925, "charged_credits": 75}
+    mock_db.add.assert_not_called()  # no double charge
+
+
+def test_spend_unknown_model_rejected(mock_db):
+    from blockhost_backend.database.schema import ProcessedSpendKey, User as UserModel
+
+    _override_internal_auth()
+
+    def db_get(model, key):
+        if model is ProcessedSpendKey:
+            return None
+        if model is UserModel:
+            return _user(balance=1000)
+        return None
+
+    mock_db.get.side_effect = db_get
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    mock_db.execute.return_value = result
+
+    resp = client.post("/api/internal/credits/spend", json=_spend_body())
+    assert resp.status_code == 422
+
+
+def test_spend_requires_internal_token(mock_db):
+    resp = client.post("/api/internal/credits/spend", json=_spend_body())
+    assert resp.status_code in (401, 403)
+
+
+# --- Paddle webhook credit packs ----------------------------------------------
+
+
+def _ledger_rows(mock_db):
+    return [
+        call.args[0]
+        for call in mock_db.add.call_args_list
+        if type(call.args[0]).__name__ == "BlockcoinTransaction"
+    ]
+
+
+def test_webhook_credit_pack_credits_balance(mock_db):
+    from blockhost_backend.database.schema import ProcessedWebhookEvent
+
+    buyer = _user(balance=0)
+
+    def db_get(model, key):
+        if model is ProcessedWebhookEvent:
+            return None
+        if model is User:
+            return buyer
+        return None
+
+    mock_db.get.side_effect = db_get
+
+    payload = {
+        "event_id": "evt_" + uuid.uuid4().hex,
+        "event_type": "transaction.completed",
+        "data": {
+            "id": "txn_" + uuid.uuid4().hex,
+            "currency_code": "USD",
+            "details": {"totals": {"grand_total": "1000"}},
+            "custom_data": {
+                "resource_type": "credit_pack",
+                "pack": "starter",
+                "user_id": str(USER_ID),
+            },
+        },
+    }
+
+    with (
+        patch("blockhost_backend.api.billing.verify_paddle_signature", return_value=True),
+        patch("blockhost_backend.api.billing.get_settings") as mock_settings,
+    ):
+        mock_settings.return_value.paddle_webhook_secret = "test-secret"
+        resp = client.post(
+            "/api/billing/paddle/webhook",
+            json=payload,
+            headers={"Paddle-Signature": "sig=whatever"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert buyer.blockcoin_balance == 1000  # starter pack credited
+    rows = _ledger_rows(mock_db)
+    assert len(rows) == 1
+    assert rows[0].amount == 1000
+
+
+def test_webhook_credit_pack_unknown_user_ignored(mock_db):
+    from blockhost_backend.database.schema import ProcessedWebhookEvent
+
+    mock_db.get.return_value = None  # no replay, no user
+
+    payload = {
+        "event_id": "evt_" + uuid.uuid4().hex,
+        "event_type": "transaction.completed",
+        "data": {
+            "id": "txn_" + uuid.uuid4().hex,
+            "custom_data": {
+                "resource_type": "credit_pack",
+                "pack": "starter",
+                "user_id": str(USER_ID),
+            },
+        },
+    }
+
+    with (
+        patch("blockhost_backend.api.billing.verify_paddle_signature", return_value=True),
+        patch("blockhost_backend.api.billing.get_settings") as mock_settings,
+    ):
+        mock_settings.return_value.paddle_webhook_secret = "test-secret"
+        resp = client.post(
+            "/api/billing/paddle/webhook",
+            json=payload,
+            headers={"Paddle-Signature": "sig=whatever"},
+        )
+
+    assert resp.status_code == 200
+    assert _ledger_rows(mock_db) == []  # unknown user: nothing credited

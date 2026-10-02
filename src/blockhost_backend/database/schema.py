@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     Enum,
     Float,
@@ -88,6 +89,26 @@ class BillingSubscriptionStatus(str, enum.Enum):
     cancelled = "cancelled"
 
 
+class BillingResourceType(str, enum.Enum):
+    """What a subscription pays for. Erex = Minecraft hosting; Blockhost = PaaS."""
+
+    minecraft_server = "minecraft_server"    # Erex (Minecraft Bedrock/Java hosting)
+    app_deployment = "app_deployment"        # Blockhost PaaS app
+    database_instance = "database_instance"  # Blockhost managed database
+    platform = "platform"                    # Blockhost Pro — user-level plan, resource_id NULL
+
+
+class PlatformPlanTier(str, enum.Enum):
+    hobby = "hobby"
+    pro = "pro"
+    enterprise = "enterprise"
+
+
+class UsageKind(str, enum.Enum):
+    compute_gb_hr = "compute_gb_hr"  # GB of RAM reserved x hours running
+    bandwidth_gb = "bandwidth_gb"    # network egress+ingress bytes as decimal GB
+
+
 class BillingTransactionStatus(str, enum.Enum):
     pending = "pending"
     paid = "paid"
@@ -166,6 +187,7 @@ class BlockcoinReason(str, enum.Enum):
     server_hosting = "server_hosting"
     purchase = "purchase"
     admin_adjustment = "admin_adjustment"
+    inference = "inference"
 
 
 class NodeState(str, enum.Enum):
@@ -271,6 +293,8 @@ class User(Base):
     referred_by_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     blockcoin_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     stripe_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Paddle customer id (captured from webhooks) — used to invoice usage overages.
+    paddle_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     # --- OAuth fields ---
     google_sub: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
@@ -284,6 +308,7 @@ class User(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     refresh_tokens: Mapped[list["RefreshToken"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+    access_tokens: Mapped[list["PersonalAccessToken"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     servers: Mapped[list["Server"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
     deployments: Mapped[list["AppDeployment"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
     projects: Mapped[list["Project"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
@@ -304,6 +329,31 @@ class RefreshToken(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="refresh_tokens")
+
+
+class PersonalAccessToken(Base):
+    """Long-lived scoped credential for CLI/CI (Tiaga) — `bh_pat_...` bearer.
+
+    Only the SHA-256 hash is stored; the raw token is shown exactly once at
+    creation. Revocation is immediate (no JWT machinery involved).
+    """
+
+    __tablename__ = "personal_access_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_personal_access_tokens_token_hash"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    token_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    user: Mapped[User] = relationship(back_populates="access_tokens")
 
 
 class Server(Base):
@@ -396,19 +446,99 @@ class BillingSubscription(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
     server_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("servers.id"), index=True, nullable=True)
-    resource_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resource_type: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="minecraft_server", server_default="minecraft_server"
+    )
     resource_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True, nullable=True)
-    plan_id: Mapped[str] = mapped_column(String(64), ForeignKey("plans.id"), index=True, nullable=False)
+    provider: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="paddle", server_default="paddle"
+    )
+    # Blockhost PaaS plans (resource_type='platform') reference platform_plans;
+    # Erex/Minecraft subscriptions keep plan_id and leave this NULL.
+    platform_plan_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("platform_plans.id"), index=True, nullable=True
+    )
+    plan_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("plans.id"), index=True, nullable=True)
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
     status: Mapped[BillingSubscriptionStatus] = mapped_column(
         Enum(BillingSubscriptionStatus), index=True, nullable=False, default=BillingSubscriptionStatus.active
     )
     provider_subscription_id: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    # Hard ceiling on overage USD charged per month for platform plans.
+    # NULL = plan default (Pro: $50); 0 = explicitly uncapped.
+    monthly_spend_cap_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
     plan: Mapped[BillingPlan] = relationship(back_populates="subscriptions")
+    platform_plan: Mapped["PlatformPlan | None"] = relationship(lazy="select")
+
+
+class PlatformPlan(Base):
+    """Blockhost PaaS pricing tier (Hobby / Pro / Enterprise), Vercel-style."""
+
+    __tablename__ = "platform_plans"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    tagline: Mapped[str | None] = mapped_column(Text, nullable=True)
+    price_monthly: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="USD", server_default="USD")
+    paddle_price_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    is_custom: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+    # Marketing copy for the pricing page.
+    features: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Machine-readable limits & metered-usage pricing; keys documented in
+    # services/platform_billing.py DEFAULT_ENTITLEMENTS.
+    entitlements: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class UsagePeriod(Base):
+    """Aggregated metered usage for one user over one calendar month."""
+
+    __tablename__ = "usage_periods"
+    __table_args__ = (
+        UniqueConstraint("user_id", "period_start", name="uq_usage_periods_user_period"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
+    period_start: Mapped[date] = mapped_column(Date, nullable=False)
+    compute_gb_hr: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal("0"))
+    bandwidth_gb: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal("0"))
+    overage_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0"))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Spend-cap alert tracking (once per period; the cap itself lives on the
+    # subscription row).
+    spend_warning_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cap_suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class UsageEvent(Base):
+    """Raw metered usage sample (immutable ledger behind UsagePeriod)."""
+
+    __tablename__ = "usage_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
+    deployment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("app_deployments.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    period_start: Mapped[date] = mapped_column(Date, nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class BillingTransaction(Base):
@@ -430,7 +560,8 @@ class BillingTransaction(Base):
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    target_plan_id: Mapped[str] = mapped_column(String(64), ForeignKey("plans.id"), nullable=False)
+    # Minecraft/Erex transactions reference a plan; platform (PaaS) ones leave this NULL.
+    target_plan_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("plans.id"), nullable=True)
 
     subscription: Mapped["BillingSubscription | None"] = relationship(
         "BillingSubscription",
@@ -622,6 +753,35 @@ class BlockcoinTransaction(Base):
     reason: Mapped[BlockcoinReason] = mapped_column(Enum(BlockcoinReason), nullable=False)
     server_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("servers.id"), nullable=True)
     meta: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ModelPrice(Base):
+    """USD price per 1M tokens for credit metering.
+
+    `model_pattern` is matched with fnmatch against the model name reported by
+    products (e.g. "gpt-4o", "glm-*"). First exact match wins, then the first
+    active wildcard row by creation order.
+    """
+
+    __tablename__ = "model_prices"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    model_pattern: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    usd_per_mtok_input: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    usd_per_mtok_output: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ProcessedSpendKey(Base):
+    """Idempotency guard for /internal/credits/spend replays."""
+
+    __tablename__ = "processed_spend_keys"
+
+    key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    charged_credits: Mapped[int] = mapped_column(Integer, nullable=False)
+    balance_after: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

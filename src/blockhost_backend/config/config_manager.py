@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     java_port_range_end: int = 25665
     backup_storage_dir: str = "backups"
     backup_temp_dir: str = "backups/tmp"
+    # Uploaded PaaS app source bundles (.tar.gz), one file per deployment id.
+    source_uploads_dir: str = "source_uploads"
     backup_retention_count: int = 7
     backup_save_hold_seconds: float = 2.0
     backup_worker_threads: int = max(2, min((os.cpu_count() or 4) // 2, 4))
@@ -72,8 +74,11 @@ class Settings(BaseSettings):
 
     worker_agent_url: str = "http://localhost:9000"
     worker_agent_token: str = "change-me-in-dev"
-    require_billing_for_apps: bool = False
-    require_billing_for_databases: bool = False
+    # Billing gates (Paddle). Keep true in production; set false only for local
+    # development without seeded subscriptions (a MAX_APPS/DATABASES_PER_USER cap
+    # still applies). Deployments additionally allow 1 free-tier app per user.
+    require_billing_for_apps: bool = True
+    require_billing_for_databases: bool = True
     max_apps_per_user: int = 10
     max_databases_per_user: int = 10
 
@@ -96,16 +101,20 @@ class Settings(BaseSettings):
     smtp_from_email: str = ""
     smtp_use_tls: bool = True
     email_verification_otp_expire_seconds: int = 60 * 60 * 24
-    razorpay_key_id: str = ""
-    razorpay_key_secret: str = ""          # matches RAZORPAY_KEY_SECRET in .env
-    razorpay_webhook_secret: str = ""     # matches RAZORPAY_WEBHOOK_SECRET in .env
-    
-    stripe_secret_key: str = ""
-    stripe_webhook_secret: str = ""
-    
+    # Billing — Paddle only (Razorpay/Stripe removed)
     paddle_env: str = "sandbox"
     paddle_webhook_secret: str = ""
     paddle_api_key: str = ""
+    # Product used to invoice monthly usage overages to the card on file.
+    # Create a "Usage Overage" product in Paddle and paste its pro_ id here;
+    # empty disables overage invoicing (periods stay open and retry).
+    paddle_usage_product_id: str = ""
+    # Prepaid credit packs: JSON env var CREDITS_PACK_PRICE_IDS mapping pack
+    # name -> Paddle one-time price id (pri_...), e.g.
+    # '{"starter": "pri_01...", "growth": "pri_01...", "scale": "pri_01..."}'.
+    # Packs without a configured price id are not purchasable (503 on checkout).
+    credit_pack_price_ids: dict[str, str] = {}
+
 
     # AWS S3 – world backup storage for durability & cross-node migration
     aws_access_key_id: str = ""

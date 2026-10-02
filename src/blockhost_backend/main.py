@@ -29,10 +29,36 @@ from blockhost_backend.services.health import check_system_health
 from blockhost_backend.services.startup import bootstrap_application_data, bootstrap_database
 
 
+def _reconcile_stuck_deployments() -> None:
+    """Reconcile orphaned or stuck deployments upon server startup."""
+    from blockhost_backend.database.db import SessionLocal
+    from blockhost_backend.database.schema import AppDeployment, DeploymentState
+    from sqlalchemy import select
+
+    logger = logging.getLogger(__name__)
+    try:
+        with SessionLocal() as db:
+            stuck = db.execute(
+                select(AppDeployment).where(
+                    AppDeployment.state.in_([DeploymentState.building, DeploymentState.created])
+                )
+            ).scalars().all()
+            if stuck:
+                logger.warning("Found %d orphaned deployments in building/created state. Reconciling...", len(stuck))
+                for dep in stuck:
+                    logger.info("Marking orphaned deployment %s as failed (server restarted during build)", dep.id)
+                    dep.state = DeploymentState.error
+                    dep.error_message = "Provisioning interrupted by server restart. Please trigger a redeploy."
+                db.commit()
+    except Exception as exc:
+        logger.error("Error during deployment startup reconciliation: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bootstrap_database()
     bootstrap_application_data()
+    _reconcile_stuck_deployments()
     yield
 
 
@@ -87,7 +113,10 @@ def create_app() -> FastAPI:
     from blockhost_backend.api import projects as projects_routes
     from blockhost_backend.api import volumes as volumes_routes
     from blockhost_backend.api import templates as templates_routes
-    
+    from blockhost_backend.api import platform_billing as platform_billing_routes
+    from blockhost_backend.api import credits as credits_routes
+    from blockhost_backend.api import credits_internal as credits_internal_routes
+
     app.include_router(deployments_routes.router)
     app.include_router(deployments_routes.legacy_router)
     app.include_router(databases_routes.router)
@@ -96,6 +125,9 @@ def create_app() -> FastAPI:
     app.include_router(domains_routes.router)
     app.include_router(volumes_routes.router)
     app.include_router(templates_routes.router)
+    app.include_router(platform_billing_routes.router)
+    app.include_router(credits_routes.router)
+    app.include_router(credits_internal_routes.router, prefix="/api")
     app.include_router(internal_routes.router, prefix="/api")
     app.include_router(wake_proxy_routes.router, prefix="/api")
 
