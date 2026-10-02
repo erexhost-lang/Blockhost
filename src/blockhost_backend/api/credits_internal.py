@@ -69,7 +69,7 @@ class SpendRequest(BaseModel):
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
     idempotency_key: str = Field(min_length=8, max_length=160)
-    product: str = Field(default="trivia", max_length=40)
+    product: str = Field(default="studio", max_length=40)
 
 
 class SpendResponse(BaseModel):
