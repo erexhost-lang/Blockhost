@@ -81,3 +81,16 @@ def revoke_all_refresh_tokens(*, db: Session, user_id: uuid.UUID) -> int:
         .values(revoked_at=utcnow())
     )
     return result.rowcount
+
+
+def rotate_refresh_token(*, db: Session, token: str) -> tuple[User, str]:
+    """Validate the presented refresh token, revoke it, and issue a fresh one.
+
+    Returns (user, new_refresh_token). The caller commits. Replaying a
+    rotated token fails (its row is revoked), which is the detection signal
+    for token theft.
+    """
+    user = validate_refresh_token(db=db, token=token)
+    revoke_refresh_token(db=db, token=token)
+    new_token = issue_refresh_token(db=db, user=user)
+    return user, new_token

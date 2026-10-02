@@ -136,8 +136,9 @@ def google_login(
             id=user.id,
             email=user.email,
             nickname=user.nickname,
+            name=user.nickname,
             referrer_code=user.referrer_code,
             blockcoin_balance=user.blockcoin_balance,
-            subscription_tier=user.subscription_tier,
+            email_verified=user.email_verified_at is not None,
         ),
     )

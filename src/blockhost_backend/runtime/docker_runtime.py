@@ -7,6 +7,7 @@ Supports safe rollouts, project-level bridge networks for isolation, and resourc
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 import time
 from dataclasses import dataclass
@@ -135,13 +136,20 @@ class DockerRuntime:
 
         env = dict(env_vars) if env_vars else {}
 
-        # Pull image
-        logger.info("Pulling image %s for deployment %s", docker_image, deployment_id)
+        # Use a locally-present image when one exists (e.g. blockhost-build-*
+        # tags built on this agent — pulling those from a registry always
+        # fails), and pull only when the image is missing. This matches plain
+        # `docker run` semantics.
         try:
-            self.client.images.pull(docker_image)
-        except docker.errors.APIError as exc:
-            logger.error("Failed to pull image %s: %s", docker_image, exc)
-            raise RuntimeError(f"Failed to pull Docker image '{docker_image}': {exc}") from exc
+            self.client.images.get(docker_image)
+            logger.info("Image %s found locally for deployment %s; skipping pull", docker_image, deployment_id)
+        except docker.errors.ImageNotFound:
+            logger.info("Pulling image %s for deployment %s", docker_image, deployment_id)
+            try:
+                self.client.images.pull(docker_image)
+            except docker.errors.APIError as exc:
+                logger.error("Failed to pull image %s: %s", docker_image, exc)
+                raise RuntimeError(f"Failed to pull Docker image '{docker_image}': {exc}") from exc
 
         logger.info("Starting container %s (image=%s, port=%d)", container_name, docker_image, internal_port)
 
@@ -462,11 +470,21 @@ class DockerRuntime:
                 "else pip install --no-cache-dir xania uvicorn; fi"
             )
             start = start_command or f"uvicorn main:app --host 0.0.0.0 --port {port}"
+            # Public PyPI lags the Xania repo; when the node has a local wheel
+            # (XANIA_WHEEL_PATH), install it first so requirements like
+            # 'xania>=4.0.2' resolve to the repo build instead of failing.
+            wheel_lines: list[str] = []
+            wheel_path = os.getenv("XANIA_WHEEL_PATH", "").strip()
+            if wheel_path and Path(wheel_path).exists():
+                wheel_file = Path(wheel_path).name
+                (build_dir / wheel_file).write_bytes(Path(wheel_path).read_bytes())
+                wheel_lines = [f"RUN pip install --no-cache-dir /app/{wheel_file}"]
             dockerfile.write_text(
                 "\n".join([
                     f"FROM python:{python_version}-slim",
                     "WORKDIR /app",
                     "COPY . .",
+                    *wheel_lines,
                     f"RUN {install}",
                     f"ENV PORT={port}",
                     f"EXPOSE {port}",
@@ -508,6 +526,104 @@ class DockerRuntime:
                 )
             return
 
+    def _docker_build_in_dir(
+        self,
+        build_dir: Path,
+        tag: str,
+        *,
+        deployment_kind: str,
+        internal_port: int,
+        install_command: str | None,
+        build_command: str | None,
+        start_command: str | None,
+        output_directory: str | None,
+        runtime_version: str | None,
+    ) -> str:
+        """Write the generated Dockerfile (unless the source ships its own) and build."""
+        self._write_generated_dockerfile(
+            build_dir,
+            deployment_kind=deployment_kind,
+            internal_port=internal_port,
+            install_command=install_command,
+            build_command=build_command,
+            start_command=start_command,
+            output_directory=output_directory,
+            runtime_version=runtime_version,
+        )
+
+        logger.info("Building Docker image %s from %s", tag, build_dir)
+        try:
+            image, build_logs = self.client.images.build(path=str(build_dir), tag=tag, rm=True)
+            logger.info("Successfully built image %s", tag)
+        except docker.errors.BuildError as exc:
+            build_log_text = "\n".join([line.get('stream', '') for line in exc.build_log if 'stream' in line])
+            logger.error("Docker build failed for %s:\n%s", tag, build_log_text)
+            raise RuntimeError(f"Docker build failed: {exc}")
+        except docker.errors.APIError as exc:
+            logger.error("Docker API error during build for %s: %s", tag, exc)
+            raise RuntimeError(f"Docker API error: {exc}")
+
+        return tag
+
+    @staticmethod
+    def _extract_source_tar(tar_path: Path, dest_dir: Path) -> None:
+        """Extract a source bundle, skipping path traversal and special members."""
+        import tarfile
+
+        def _safe_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            name = member.name.replace("\\", "/")
+            if name.startswith(("/", "\\")) or ".." in Path(name).parts:
+                return None
+            if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+                return None
+            return member
+
+        with tarfile.open(tar_path, mode="r:gz") as tar:
+            for member in tar.getmembers():
+                safe = _safe_member(member)
+                if safe is not None:
+                    # Members were vetted by _safe_member; fully_trusted skips the
+                    # stdlib's own filter (which would abort on any odd symlink).
+                    tar.extract(safe, path=dest_dir, filter="fully_trusted")
+
+    def build_from_upload(
+        self,
+        tar_path: Path | str,
+        deployment_id: str,
+        *,
+        deployment_kind: str = "xania",
+        internal_port: int = 8080,
+        install_command: str | None = None,
+        build_command: str | None = None,
+        start_command: str | None = None,
+        output_directory: str | None = None,
+        runtime_version: str | None = None,
+    ) -> str:
+        """Build an image from an uploaded source bundle (.tar.gz)."""
+        import tempfile
+        import shutil
+        from pathlib import Path
+
+        tag = f"blockhost-build-{deployment_id}"
+        logger.info("Building %s from uploaded bundle %s", tag, tar_path)
+
+        build_dir = Path(tempfile.mkdtemp(prefix=f"build-{deployment_id}-"))
+        try:
+            self._extract_source_tar(Path(tar_path), build_dir)
+            return self._docker_build_in_dir(
+                build_dir,
+                tag,
+                deployment_kind=deployment_kind,
+                internal_port=internal_port,
+                install_command=install_command,
+                build_command=build_command,
+                start_command=start_command,
+                output_directory=output_directory,
+                runtime_version=runtime_version,
+            )
+        finally:
+            shutil.rmtree(build_dir, ignore_errors=True)
+
     def build_from_github(
         self,
         repo_url: str,
@@ -543,8 +659,9 @@ class DockerRuntime:
                 logger.error("Git clone failed:\nSTDOUT:\n%s\nSTDERR:\n%s", result.stdout, result.stderr)
                 raise RuntimeError(f"Git clone failed: {result.stderr}")
 
-            self._write_generated_dockerfile(
+            return self._docker_build_in_dir(
                 build_dir,
+                tag,
                 deployment_kind=deployment_kind,
                 internal_port=internal_port,
                 install_command=install_command,
@@ -553,20 +670,6 @@ class DockerRuntime:
                 output_directory=output_directory,
                 runtime_version=runtime_version,
             )
-
-            logger.info("Building Docker image %s from %s", tag, build_dir)
-            try:
-                image, build_logs = self.client.images.build(path=str(build_dir), tag=tag, rm=True)
-                logger.info("Successfully built image %s", tag)
-            except docker.errors.BuildError as exc:
-                build_log_text = "\n".join([line.get('stream', '') for line in exc.build_log if 'stream' in line])
-                logger.error("Docker build failed for %s:\n%s", tag, build_log_text)
-                raise RuntimeError(f"Docker build failed: {exc}")
-            except docker.errors.APIError as exc:
-                logger.error("Docker API error during build for %s: %s", tag, exc)
-                raise RuntimeError(f"Docker API error: {exc}")
-
-            return tag
         finally:
             shutil.rmtree(build_dir, ignore_errors=True)
 

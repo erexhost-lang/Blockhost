@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from blockhost_backend.config.config_manager import get_settings
+from blockhost_backend.config.config_manager import get_settings, resolve_data_path
 from blockhost_backend.database.db import SessionLocal
 from blockhost_backend.database.schema import (
     AppDeployment,
@@ -85,6 +85,81 @@ def _provision_minecraft_server(db: Session, server_id: uuid.UUID) -> None:
         db.commit()
 
 
+def _wait_for_agent_build(
+    db: Session,
+    node: Node,
+    deployment: AppDeployment,
+    revision: DeploymentRevision | None,
+    settings,
+    source_label: str,
+) -> str:
+    """Poll the agent's build-status endpoint until the image is built.
+
+    Returns the built image tag; raises on error/timeout. Keeps the deployment
+    row in `building` state while polling so status pollers see progress.
+    """
+    import time
+
+    status_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-status"
+    start_poll = time.time()
+    max_poll_seconds = getattr(settings, "MAX_BUILD_TIMEOUT_SECONDS", 900)
+    poll_interval = 3.0
+
+    while True:
+        if time.time() - start_poll > max_poll_seconds:
+            timeout_msg = f"Build timed out on worker node agent after {max_poll_seconds} seconds."
+            if revision:
+                revision.build_logs = timeout_msg
+                revision.error_message = timeout_msg
+                db.commit()
+            raise TimeoutError(timeout_msg)
+
+        # Ensure the UI knows we are building
+        if deployment.state != DeploymentState.building:
+            deployment.state = DeploymentState.building
+            db.commit()
+
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(
+                    status_url,
+                    headers={"Authorization": f"Bearer {settings.worker_agent_token}"}
+                )
+                resp.raise_for_status()
+                status_data = resp.json()
+                build_status = status_data.get("status")
+        except Exception as poll_err:
+            logger.warning("Error checking build status for %s (will retry): %s", deployment.id, poll_err)
+            build_status = "running"
+            status_data = {}
+
+        if build_status == "success":
+            image_tag = status_data.get("image_tag")
+            if not image_tag:
+                raise RuntimeError(f"{source_label} build succeeded but the agent returned no image tag.")
+            logger.info("%s build succeeded for %s (%s)", source_label, deployment.id, image_tag)
+            build_log_text = status_data.get("build_logs", "")
+            if revision:
+                revision.image_tag = image_tag
+                revision.status = DeploymentState.building
+                revision.build_logs = build_log_text or f"Build succeeded. Image: {image_tag}"
+            db.commit()
+            return image_tag
+        elif build_status == "error":
+            error_msg = status_data.get("error") or f"{source_label} build failed on the agent. Check agent logs."
+            if revision:
+                revision.build_logs = error_msg
+                revision.error_message = error_msg
+                db.commit()
+            raise RuntimeError(error_msg)
+        elif build_status == "unknown":
+            raise RuntimeError(f"{source_label} build status unknown.")
+
+        logger.info("Build for %s still in progress... waiting %.1f seconds.", deployment.id, poll_interval)
+        time.sleep(poll_interval)
+        poll_interval = min(5.0, poll_interval * 1.2)
+
+
 def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
     deployment = db.get(AppDeployment, deployment_id)
     if not deployment:
@@ -109,7 +184,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
             if not node:
                 raise RuntimeError(f"Assigned node {deployment.node_id} no longer exists")
 
-        # Step 1.5: Trigger GitHub Build if needed
+        # Step 1.5: Build the image on the agent (GitHub clone or uploaded bundle)
         settings = get_settings()
         revision = _latest_revision(db, deployment.id)
         if deployment.github_repo_url:
@@ -134,50 +209,45 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                 )
                 resp.raise_for_status()
 
-            # Poll for build status
-            status_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-status"
-            import time
-            while True:
-                # Ensure the UI knows we are building
-                if deployment.state != DeploymentState.building:
-                    deployment.state = DeploymentState.building
-                    db.commit()
+            image_tag = _wait_for_agent_build(db, node, deployment, revision, settings, "GitHub")
+            deployment.docker_image = image_tag
+            db.commit()
+        else:
+            # Uploaded-source deployments: the control plane holds a .tar.gz saved by
+            # POST /api/apps/{id}/source; stream it to the agent for build.
+            bundle_path = resolve_data_path(settings.source_uploads_dir) / f"{deployment.id}.tar.gz"
+            if bundle_path.exists():
+                logger.info("Uploading source bundle for %s to node %s", deployment.id, node.id)
+                build_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-upload"
+                build_data = {
+                    "deployment_kind": deployment.deployment_kind.value if deployment.deployment_kind else "xania",
+                    "internal_port": str(deployment.internal_port),
+                    "install_command": deployment.install_command or "",
+                    "build_command": deployment.build_command or "",
+                    "start_command": deployment.start_command or "",
+                    "output_directory": deployment.output_directory or "",
+                    "runtime_version": deployment.runtime_version or "",
+                }
+                with bundle_path.open("rb") as bundle_fh:
+                    with httpx.Client(timeout=60.0) as client:
+                        resp = client.post(
+                            build_url,
+                            headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                            files={"file": (bundle_path.name, bundle_fh, "application/gzip")},
+                            data=build_data,
+                        )
+                        resp.raise_for_status()
 
-                with httpx.Client(timeout=10.0) as client:
-                    resp = client.get(
-                        status_url,
-                        headers={"Authorization": f"Bearer {settings.worker_agent_token}"}
-                    )
-                    resp.raise_for_status()
-                    status_data = resp.json()
-                    build_status = status_data.get("status")
-
-                if build_status == "success":
-                    logger.info("GitHub build succeeded for %s", deployment.id)
-                    image_tag = status_data.get("image_tag")
-                    build_log_text = status_data.get("build_logs", "")
-                    if image_tag:
-                        deployment.docker_image = image_tag
-                        if revision:
-                            revision.image_tag = image_tag
-                            revision.status = DeploymentState.building
-                            revision.build_logs = build_log_text or f"Build succeeded. Image: {image_tag}"
-                        db.commit()
-                    break
-                elif build_status == "error":
-                    error_msg = status_data.get("error") or "GitHub build failed on the agent. Check agent logs."
-                    if revision:
-                        revision.build_logs = error_msg
-                        revision.error_message = error_msg
-                        db.commit()
-                    raise RuntimeError(error_msg)
-                elif build_status == "unknown":
-                    raise RuntimeError("GitHub build status unknown.")
-                
-                logger.info("Build for %s still in progress... waiting 5 seconds.", deployment.id)
-                time.sleep(5)
-
-
+                image_tag = _wait_for_agent_build(db, node, deployment, revision, settings, "Source upload")
+                deployment.docker_image = image_tag
+                db.commit()
+                # Bundle consumed; deleting keeps the control plane from silently
+                # rebuilding old source on later restarts/rollbacks.
+                bundle_path.unlink(missing_ok=True)
+            elif (deployment.docker_image or "").startswith(("blockhost-upload-", "blockhost-pending-")):
+                raise RuntimeError(
+                    "No source bundle uploaded for this deployment yet. Upload source before deploying."
+                )
         # Step 2: Make HTTP call to Agent to start container
         agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/start"
         
@@ -354,3 +424,76 @@ def _provision_database_instance(db: Session, database_id: uuid.UUID) -> None:
         logger.exception("Failed to provision database %s", database_id)
         database.state = DeploymentState.error
         db.commit()
+
+
+def suspend_resource(resource_type: str, resource_id: uuid.UUID) -> None:
+    """
+    Asynchronously deprovisions / stops a canceled or expired resource container/process.
+    Ensures compute on worker agent nodes is shut down when subscriptions end.
+    """
+    logger.info("Starting background teardown/suspension for %s %s", resource_type, resource_id)
+    with SessionLocal() as db:
+        try:
+            if resource_type == "minecraft_server":
+                _suspend_minecraft_server(db, resource_id)
+            elif resource_type == "app_deployment":
+                _suspend_app_deployment(db, resource_id)
+            elif resource_type == "database_instance":
+                _suspend_database_instance(db, resource_id)
+            else:
+                logger.error("Unknown resource type for suspension: %s", resource_type)
+        except Exception:
+            logger.exception("Suspension failed for %s %s", resource_type, resource_id)
+
+
+def _suspend_minecraft_server(db: Session, server_id: uuid.UUID) -> None:
+    server = db.get(Server, server_id)
+    if not server:
+        logger.error("Minecraft server %s not found for suspension", server_id)
+        return
+    orchestrator = get_server_lifecycle_orchestrator()
+    try:
+        orchestrator.stop_server(server)
+        logger.info("Successfully stopped minecraft server %s", server_id)
+    except Exception as e:
+        logger.warning("Error stopping minecraft server %s: %s", server_id, e)
+    server.state = ServerState.suspended
+    db.commit()
+
+
+def _suspend_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
+    dep = db.get(AppDeployment, deployment_id)
+    if not dep:
+        logger.error("App deployment %s not found for suspension", deployment_id)
+        return
+    if dep.node_id:
+        try:
+            node = db.get(Node, dep.node_id)
+            if node and node.ip_address:
+                settings = get_settings()
+                agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
+                httpx.post(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+                logger.info("Successfully dispatched stop to agent node %s for deployment %s", node.id, dep.id)
+        except Exception as e:
+            logger.error("Failed to stop app deployment %s on agent: %s", dep.id, e)
+    dep.state = DeploymentState.suspended
+    db.commit()
+
+
+def _suspend_database_instance(db: Session, database_id: uuid.UUID) -> None:
+    db_instance = db.get(DatabaseInstance, database_id)
+    if not db_instance:
+        logger.error("Database instance %s not found for suspension", database_id)
+        return
+    if db_instance.node_id:
+        try:
+            node = db.get(Node, db_instance.node_id)
+            if node and node.ip_address:
+                settings = get_settings()
+                agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_instance.id}/stop"
+                httpx.post(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+                logger.info("Successfully dispatched stop to agent node %s for database %s", node.id, db_instance.id)
+        except Exception as e:
+            logger.error("Failed to stop database %s on agent: %s", db_instance.id, e)
+    db_instance.state = DeploymentState.suspended
+    db.commit()

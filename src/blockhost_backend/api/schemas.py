@@ -61,6 +61,8 @@ class UserOut(BaseModel):
     id: uuid.UUID
     email: EmailStr
     nickname: str
+    # Alias of nickname for Trivia / Tiaga clients that expect `name`.
+    name: str = ""
     referrer_code: str
     blockcoin_balance: int
     email_verified: bool = False

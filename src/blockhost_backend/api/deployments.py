@@ -2,29 +2,34 @@
 PaaS Deployments API.
 """
 import logging
+import os
 import re
+import tempfile
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query, WebSocket, WebSocketDisconnect, Request
+from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query, WebSocket, WebSocketDisconnect, Request, File, UploadFile
 from pydantic import BaseModel, Field, computed_field, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from blockhost_backend.api.deps import get_current_user, authenticate_ws_user
+from blockhost_backend.api.deps import get_current_user, authenticate_ws_user, upload_rate_limit
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import (
     AppDeployment, CustomDomain, DomainStatus, DeploymentState, HealthStatus,
     User, Node, DeploymentKind, SourceType, DeploymentRevision, RevisionTrigger,
-    BillingSubscription,
+    BillingSubscription, BillingSubscriptionStatus,
 )
 import httpx
-from blockhost_backend.config.config_manager import get_settings
+from blockhost_backend.config.config_manager import get_settings, resolve_data_path
+from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.provisioning import provision_resource
 
 logger = logging.getLogger(__name__)
+
+MAX_SOURCE_UPLOAD_SIZE = 100 * 1024 * 1024  # matches the agent-side bundle limit
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
 legacy_router = APIRouter(prefix="/api/deployments", tags=["deployments"])
@@ -201,6 +206,41 @@ def create_deployment(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    # Billing gate — plan entitlements decide (Hobby = free default, Pro = platform sub).
+    # REQUIRE_BILLING_FOR_APPS=false (local dev) bypasses plans and applies a flat cap.
+    settings = get_settings()
+    owned_apps = db.execute(
+        select(func.count()).select_from(AppDeployment).where(AppDeployment.owner_id == user.id)
+    ).scalar_one()
+    if settings.require_billing_for_apps:
+        ent = get_entitlements(db, user.id)
+        max_apps = int(ent["max_apps"])
+        if max_apps >= 0 and owned_apps >= max_apps:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows {max_apps} app(s). Upgrade to Pro for 25 apps.",
+            )
+        max_ram = int(ent["max_ram_mb_per_app"])
+        if payload.ram_limit_mb > max_ram:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_ram} MB RAM per app (requested {payload.ram_limit_mb}). Upgrade to Pro for 4 GB.",
+            )
+        max_cpu = float(ent["max_cpu_per_app"])
+        if payload.cpu_limit > max_cpu:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_cpu} vCPU per app (requested {payload.cpu_limit}). Upgrade to Pro for 2 vCPU.",
+            )
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
+    elif owned_apps >= settings.max_apps_per_user:
+        raise HTTPException(
+            status_code=402,
+            detail=f"App limit reached ({settings.max_apps_per_user}). Enable billing or raise MAX_APPS_PER_USER.",
+        )
+
     node = select_best_node(db, required_ram_mb=payload.ram_limit_mb)
     if not node:
         raise HTTPException(status_code=503, detail="No capacity available")
@@ -210,6 +250,10 @@ def create_deployment(
     resolved_image = payload.docker_image
     if payload.source_type == SourceType.github:
         resolved_image = f"blockhost-build-{dep_id}"
+    elif payload.source_type == SourceType.upload:
+        resolved_image = payload.docker_image or f"blockhost-upload-{dep_id}"
+    if not resolved_image:
+        resolved_image = f"blockhost-pending-{dep_id}"
 
     # Default framework settings
     build_cmd = payload.build_command
@@ -274,7 +318,11 @@ def create_deployment(
     db.commit()
     db.refresh(dep)
 
-    background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
+    # Upload-source deployments are provisioned by POST /{id}/deploy only after
+    # the source bundle has been uploaded; provisioning now would start a
+    # nonexistent image. GitHub/image sources still provision immediately.
+    if payload.source_type != SourceType.upload:
+        background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
 
     return dep
 
@@ -285,6 +333,64 @@ def get_deployment(
     db: Session = Depends(get_db),
 ):
     return _get_deployment(db, deployment_id, user)
+
+
+@router.post("/{deployment_id}/source")
+async def upload_deployment_source(
+    deployment_id: uuid.UUID,
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _: None = Depends(upload_rate_limit()),
+):
+    """Receive a .tar.gz source bundle for upload-style deployments.
+
+    Clients (Trivia studio, CI) bundle the workspace and post it here before
+    calling POST /{id}/deploy; provisioning then forwards the bundle to the
+    node agent, which extracts it and builds the image.
+    """
+    dep = _get_deployment(db, deployment_id, user)
+    filename = file.filename or ""
+    if not filename.endswith((".tar.gz", ".tgz")):
+        raise HTTPException(status_code=415, detail="Only .tar.gz source bundles are accepted")
+
+    uploads_dir = resolve_data_path(get_settings().source_uploads_dir)
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    final_path = uploads_dir / f"{dep.id}.tar.gz"
+    total_size = 0
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f"source-{dep.id}-", suffix=".tar.gz", dir=str(uploads_dir))
+    os.close(tmp_fd)
+    try:
+        with open(tmp_name, "wb") as buffer:
+            while chunk := await file.read(1024 * 1024):
+                total_size += len(chunk)
+                if total_size > MAX_SOURCE_UPLOAD_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Source bundle too large (max {MAX_SOURCE_UPLOAD_SIZE // 1024 // 1024}MB)",
+                    )
+                buffer.write(chunk)
+        os.replace(tmp_name, final_path)
+    except HTTPException:
+        os.unlink(tmp_name)
+        raise
+    except Exception as exc:
+        os.unlink(tmp_name)
+        raise HTTPException(status_code=500, detail=f"Failed to store source bundle: {exc}")
+
+    # Provisioning keys off this tag to send the bundle to the agent for build.
+    dep.docker_image = f"blockhost-build-{dep.id}"
+    db.commit()
+
+    logger.info("Stored source bundle for deployment %s (%d bytes) from %s", dep.id, total_size, filename)
+    return {
+        "status": "uploaded",
+        "deployment_id": str(dep.id),
+        "size_bytes": total_size,
+        "docker_image": dep.docker_image,
+        "state": dep.state.value if hasattr(dep.state, "value") else dep.state,
+    }
 
 
 @router.patch("/{deployment_id}", response_model=DeploymentOut)
@@ -316,12 +422,13 @@ def update_deployment(
 @router.post("/{deployment_id}/restart", response_model=DeploymentOut)
 def restart_deployment(
     deployment_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     dep = _get_deployment(db, deployment_id, user)
     dep.state = DeploymentState.building
-    
+
     _deactivate_old_revisions(db, dep.id)
     revision = DeploymentRevision(
         deployment_id=dep.id,
@@ -340,7 +447,9 @@ def restart_deployment(
         dep.node_id = node.id
         db.commit()
 
-    provision_resource("app_deployment", str(dep.id))
+    # Provision in the background so deploy clients (Trivia studio, Tiaga) get an
+    # immediate response with state=building and can poll GET /{id} for progress.
+    background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
     db.refresh(dep)
     return dep
 
@@ -469,11 +578,11 @@ def delete_deployment(
         subs = db.execute(
             select(BillingSubscription).where(
                 BillingSubscription.resource_type == "app_deployment",
-                BillingSubscription.resource_id == str(dep.id),
+                BillingSubscription.resource_id == dep.id,
             )
         ).scalars().all()
         for sub in subs:
-            sub.status = "cancelled"
+            sub.status = BillingSubscriptionStatus.cancelled
     except Exception as e:
         logger.warning("Failed to cancel billing for deployment %s: %s", dep.id, e)
 

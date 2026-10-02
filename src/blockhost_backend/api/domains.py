@@ -20,6 +20,7 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import AppDeployment, CustomDomain, DeploymentState, DomainStatus, Node, User
 from blockhost_backend.services.ingress import ingress_service
+from blockhost_backend.services.platform_billing import get_entitlements
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,14 @@ _DOMAIN_REGEX = re.compile(
 # Schemas
 # ---------------------------------------------------------------------------
 
+RESERVED_SUBDOMAINS = {
+    "admin", "administrator", "api", "auth", "login", "signin", "signup",
+    "billing", "payment", "checkout", "dashboard", "portal", "secure",
+    "verification", "verify", "support", "help", "root", "system", "status",
+    "mail", "email", "smtp", "account", "settings", "paypal", "stripe",
+    "coinbase", "binance", "metamask", "apple", "google"
+}
+
 class CreateDomainRequest(BaseModel):
     domain: str = Field(..., json_schema_extra={"example": "app.example.com"})
 
@@ -44,6 +53,13 @@ class CreateDomainRequest(BaseModel):
         domain = v.strip().lower()
         if not _DOMAIN_REGEX.match(domain):
             raise ValueError("Invalid domain name format. Must be a valid hostname like app.example.com")
+        
+        # Anti-phishing check for platform subdomains
+        for suffix in [".blockhost.io", ".blockhost.sryze.cc"]:
+            if domain.endswith(suffix):
+                sub = domain[:-len(suffix)].split(".")[-1]
+                if sub in RESERVED_SUBDOMAINS:
+                    raise ValueError(f"Domain prefix '{sub}' is reserved to prevent brand impersonation.")
         return domain
 
 
@@ -90,6 +106,14 @@ def attach_custom_domain(
 ) -> DomainOut:
     """Attach a new custom domain to a deployment in pending_dns status."""
     deployment = _get_deployment_for_user(deployment_id, user, db)
+
+    # Custom domains are a Pro feature.
+    ent = get_entitlements(db, user.id)
+    if not ent.get("custom_domains"):
+        raise HTTPException(
+            status_code=402,
+            detail="Custom domains are available on the Pro plan. Upgrade to attach your own domain.",
+        )
 
     # Check if domain already attached to any deployment
     existing = db.execute(

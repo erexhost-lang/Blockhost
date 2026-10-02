@@ -1,19 +1,29 @@
 import logging
 import uuid
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from blockhost_backend.api.deps import get_current_user
 from blockhost_backend.database.db import get_db
-from blockhost_backend.database.schema import DatabaseInstance, DatabaseEngine, DeploymentState, User, Node, Project
+from blockhost_backend.database.schema import (
+    BillingSubscription,
+    BillingSubscriptionStatus,
+    DatabaseInstance,
+    DatabaseEngine,
+    DeploymentState,
+    User,
+    Node,
+    Project,
+)
 import httpx
 from blockhost_backend.config.config_manager import get_settings
+from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.provisioning import provision_resource
 
@@ -86,6 +96,45 @@ def create_database(
     project = db.get(Project, payload.project_id)
     if not project or project.owner_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
+
+    # Billing gate — plan entitlements decide (Hobby includes 1 small database).
+    # REQUIRE_BILLING_FOR_DATABASES=false (local dev) applies a flat cap instead.
+    settings = get_settings()
+    if settings.require_billing_for_databases:
+        ent = get_entitlements(db, user.id)
+        max_dbs = int(ent["max_databases"])
+        if max_dbs >= 0:
+            owned_dbs = db.execute(
+                select(func.count())
+                .select_from(DatabaseInstance)
+                .join(DatabaseInstance.project)
+                .where(Project.owner_id == user.id)
+            ).scalar_one()
+            if owned_dbs >= max_dbs:
+                raise HTTPException(
+                    status_code=402,
+                    detail=f"Your plan allows {max_dbs} managed database(s). Upgrade to Pro for 10.",
+                )
+        if payload.ram_limit_mb > int(ent["max_ram_mb_per_app"]):
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {ent['max_ram_mb_per_app']} MB RAM per database. Upgrade to Pro for more.",
+            )
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
+    else:
+        owned_dbs = db.execute(
+            select(func.count())
+            .select_from(DatabaseInstance)
+            .join(DatabaseInstance.project)
+            .where(Project.owner_id == user.id)
+        ).scalar_one()
+        if owned_dbs >= settings.max_databases_per_user:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Database limit reached ({settings.max_databases_per_user}). Enable billing or raise MAX_DATABASES_PER_USER.",
+            )
 
     node = select_best_node(db, required_ram_mb=payload.ram_limit_mb)
     if not node:
@@ -223,12 +272,13 @@ def delete_database(
         from blockhost_backend.database.schema import BillingSubscription
         subs = db.execute(
             select(BillingSubscription).where(
-                BillingSubscription.resource_type == "database",
-                BillingSubscription.resource_id == str(db_instance.id),
+                # Must match the webhook vocabulary: BillingResourceType.database_instance
+                BillingSubscription.resource_type == "database_instance",
+                BillingSubscription.resource_id == db_instance.id,
             )
         ).scalars().all()
         for sub in subs:
-            sub.status = "cancelled"
+            sub.status = BillingSubscriptionStatus.cancelled
     except Exception as e:
         logger.warning("Failed to cancel billing for database %s: %s", db_instance.id, e)
 

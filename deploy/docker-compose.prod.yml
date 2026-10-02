@@ -53,6 +53,8 @@ services:
       BACKGROUND_WORKERS_IN_API: "true"
     volumes:
       - bedrock_data:/app/data
+      - ../alembic:/app/alembic:ro
+      - ../src:/app/src:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -80,6 +82,8 @@ services:
       PRODUCTION_MODE: "true"
     volumes:
       - bedrock_data:/app/data
+      - ../alembic:/app/alembic:ro
+      - ../src:/app/src:ro
     depends_on:
       postgres:
         condition: service_healthy

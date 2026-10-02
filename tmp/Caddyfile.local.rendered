@@ -1,0 +1,21 @@
+{
+	admin localhost:2019
+	auto_https off
+}
+
+# Local ingress. Static routes below; per-app routes (<deployment-id>.lvh.me)
+# are injected at runtime by the Control Plane through the Caddy Admin API:
+#   POST http://127.0.0.1:2019/config/apps/http/servers/srv0/routes
+# The container runs with --network host so upstreams can dial 127.0.0.1:<host_port>
+# (the loopback IP reported by locally registered agent nodes).
+:8080 {
+	@api host api.lvh.me
+	handle @api {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	@trivia host trivia.lvh.me
+	handle @trivia {
+		reverse_proxy 127.0.0.1:8001
+	}
+}

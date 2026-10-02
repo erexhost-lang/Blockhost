@@ -1,7 +1,9 @@
-# HTTP-only for IP deploys. For a real domain + TLS, use:
-# {$DOMAIN:localhost} { ... }
-
-blockhost.sryze.cc {
+blockhost.nx.kg, api.blockhost.nx.kg {
 	encode zstd gzip
 	reverse_proxy api:8000
-} 
+}
+
+trivia.ryzn.pro {
+	encode zstd gzip
+	reverse_proxy 172.17.0.1:8001
+}

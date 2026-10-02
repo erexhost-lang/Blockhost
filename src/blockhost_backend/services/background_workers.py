@@ -35,6 +35,7 @@ def start_background_workers() -> None:
     from blockhost_backend.api.nodes import start_node_watchdog_once
     from blockhost_backend.services.node_rebalancer import start_node_rebalancer_once
     from blockhost_backend.services.auto_sleeper import start_auto_sleeper_once
+    from blockhost_backend.services.platform_billing import start_usage_billing_once
     from blockhost_backend.orchestrator.database_backup_scheduler import start_database_backup_scheduler_once
 
     start_subscription_expiration_worker_once()
@@ -44,6 +45,7 @@ def start_background_workers() -> None:
     start_database_backup_scheduler_once()
     start_node_rebalancer_once()
     start_auto_sleeper_once()
+    start_usage_billing_once()
     logger.info("Background workers started")
 
 

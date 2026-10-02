@@ -89,3 +89,35 @@ A lightweight `systemd` Python daemon running on every worker node. It translate
 
 ### 3. The Client UI
 A beautiful, highly interactive cross-platform dashboard built with **Flutter**. Users can view live server logs, manage their custom domains (`url_launcher` integrated), view memory charts, and deploy apps with a single click.
+
+---
+
+## 🌐 Unified Developer Ecosystem (Trivia & Tiaga CLI)
+
+Blockhost functions as the central cloud compute and identity layer for a modern 3-tier developer platform:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│               CENTRAL IDENTITY & COMPUTE (BLOCKHOST)            │
+│  PostgreSQL `users` table • Argon2id • 6-Digit Email OTP • JWT  │
+└────────────────────────────────┬────────────────────────────────┘
+                                 │
+           ┌─────────────────────┴─────────────────────┐
+           ▼                                           ▼
+ ┌───────────────────┐                       ┌───────────────────┐
+ │    TRIVIA WEB     │                       │     TIAGA CLI     │
+ │  AI Vibe-Coding   │  ◄── `tiaga pull` ──  │  Terminal Coding  │
+ │  Rapid Prototypes │  ── `tiaga deploy` ─► │  & Local Dev Loop │
+ └───────────────────┘                       └───────────────────┘
+```
+
+### 1. Single Sign-On (SSO) Architecture
+- **Single Source of Truth**: The Blockhost Control Plane PostgreSQL database houses the primary `users` table (`id`, `email`, `auth_hash`, `nickname`, `email_verified_at`, `blockcoin_balance`).
+- **Zero-Friction Authentication**: An account registered on Blockhost works instantly on Trivia web and Tiaga terminal CLI (`tiaga login`), and vice versa.
+- **Argon2id + Email Verification**: Accounts are secured with modern Argon2 password hashing and require 6-digit email OTP verification before activation.
+- **Shared JWT Tokens**: A unified HMAC-SHA256 token format allows seamless authorization across both web and terminal clients.
+
+### 2. Developer Flywheel
+1. **Explore & Generate**: Users prototype web applications using natural language in **Trivia**.
+2. **Develop Locally**: Developers pull code locally to hack offline using **Tiaga CLI** (`tiaga pull`, `tiaga dev`).
+3. **Deploy Instantly**: Running `tiaga deploy` bundles the application, contacts Blockhost, provisions isolated Docker containers, mounts persistent EFS storage, and configures auto-renewing SSL certificates via Caddy.

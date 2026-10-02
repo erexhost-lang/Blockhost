@@ -42,6 +42,9 @@ def upgrade():
     with op.batch_alter_table('projects', schema=None) as batch_op:
         batch_op.create_index(batch_op.f('ix_projects_owner_id'), ['owner_id'], unique=False)
 
+    from sqlalchemy.dialects import postgresql
+    deploymentstate = postgresql.ENUM('created', 'building', 'running', 'suspended', 'stopped', 'error', name='deploymentstate', create_type=False)
+
     op.create_table('database_instances',
     sa.Column('id', sa.Uuid(), nullable=False),
     sa.Column('project_id', sa.Uuid(), nullable=False),
@@ -58,7 +61,7 @@ def upgrade():
     sa.Column('cpu_limit', sa.Float(), nullable=False),
     sa.Column('storage_limit_mb', sa.Integer(), nullable=False),
     sa.Column('volume_path', sa.String(length=1024), nullable=False),
-    sa.Column('state', sa.Enum('created', 'building', 'running', 'suspended', 'stopped', 'error', name='deploymentstate'), nullable=False),
+    sa.Column('state', deploymentstate, nullable=False),
     sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
     sa.ForeignKeyConstraint(['node_id'], ['nodes.id'], ),
@@ -74,7 +77,7 @@ def upgrade():
     sa.Column('deployment_id', sa.Uuid(), nullable=False),
     sa.Column('image_tag', sa.String(length=255), nullable=True),
     sa.Column('commit_sha', sa.String(length=64), nullable=True),
-    sa.Column('status', sa.Enum('created', 'building', 'running', 'suspended', 'stopped', 'error', name='deploymentstate'), nullable=False),
+    sa.Column('status', deploymentstate, nullable=False),
     sa.Column('build_logs', sa.Text(), nullable=True),
     sa.Column('runtime_logs', sa.Text(), nullable=True),
     sa.Column('deployed_at', sa.DateTime(timezone=True), nullable=True),
@@ -85,7 +88,6 @@ def upgrade():
     with op.batch_alter_table('deployment_revisions', schema=None) as batch_op:
         batch_op.create_index(batch_op.f('ix_deployment_revisions_deployment_id'), ['deployment_id'], unique=False)
 
-    from sqlalchemy.dialects import postgresql
     deploymentkind = postgresql.ENUM('docker_image', 'dockerfile', 'nextjs', 'fastapi', 'static_site', name='deploymentkind')
     deploymentkind.create(op.get_bind(), checkfirst=True)
     
@@ -94,8 +96,8 @@ def upgrade():
 
     with op.batch_alter_table('app_deployments', schema=None) as batch_op:
         batch_op.add_column(sa.Column('project_id', sa.Uuid(), nullable=True))
-        batch_op.add_column(sa.Column('deployment_kind', sa.Enum('docker_image', 'dockerfile', 'nextjs', 'fastapi', 'static_site', name='deploymentkind'), nullable=False, server_default='docker_image'))
-        batch_op.add_column(sa.Column('source_type', sa.Enum('github', 'docker_image', 'upload', name='sourcetype'), nullable=False, server_default='docker_image'))
+        batch_op.add_column(sa.Column('deployment_kind', postgresql.ENUM('docker_image', 'dockerfile', 'nextjs', 'fastapi', 'static_site', name='deploymentkind', create_type=False), nullable=False, server_default='docker_image'))
+        batch_op.add_column(sa.Column('source_type', postgresql.ENUM('github', 'docker_image', 'upload', name='sourcetype', create_type=False), nullable=False, server_default='docker_image'))
         batch_op.add_column(sa.Column('build_command', sa.String(length=255), nullable=True))
         batch_op.add_column(sa.Column('start_command', sa.String(length=255), nullable=True))
         batch_op.add_column(sa.Column('install_command', sa.String(length=255), nullable=True))

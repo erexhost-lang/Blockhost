@@ -19,6 +19,7 @@ import psutil
 import websockets
 from fastapi import (
     FastAPI,
+    BackgroundTasks,
     Depends,
     Form,
     HTTPException,
@@ -1854,6 +1855,91 @@ def get_build_status(
     _validate_server_id(deployment_id)
     status = _build_status.get(deployment_id, "unknown")
     return {"status": status, **_build_results.get(deployment_id, {})}
+
+
+class BuildUploadPayload(BaseModel):
+    deployment_kind: str = "xania"
+    internal_port: int = 8080
+    install_command: str | None = None
+    build_command: str | None = None
+    start_command: str | None = None
+    output_directory: str | None = None
+    runtime_version: str | None = None
+
+
+def _run_upload_build(deployment_id: str, tar_path: str, payload: BuildUploadPayload) -> None:
+    try:
+        _build_status[deployment_id] = "building"
+        _build_results.pop(deployment_id, None)
+        image_tag = docker_runtime.build_from_upload(
+            tar_path,
+            deployment_id,
+            deployment_kind=payload.deployment_kind,
+            internal_port=payload.internal_port,
+            install_command=payload.install_command,
+            build_command=payload.build_command,
+            start_command=payload.start_command,
+            output_directory=payload.output_directory,
+            runtime_version=payload.runtime_version,
+        )
+        _build_results[deployment_id] = {"image_tag": image_tag}
+        _build_status[deployment_id] = "success"
+    except Exception as exc:
+        logger.error("Source upload build failed for %s: %s", deployment_id, exc)
+        _build_results[deployment_id] = {"error": str(exc)}
+        _build_status[deployment_id] = "error"
+    finally:
+        try:
+            os.unlink(tar_path)
+        except OSError:
+            pass
+
+
+@app.post("/agent/deployments/{deployment_id}/build-upload")
+async def build_upload(
+    deployment_id: str,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    deployment_kind: str = Form("xania"),
+    internal_port: int = Form(8080),
+    install_command: str = Form(""),
+    build_command: str = Form(""),
+    start_command: str = Form(""),
+    output_directory: str = Form(""),
+    runtime_version: str = Form(""),
+    _token: str = Depends(verify_token),
+) -> Any:
+    """Receive a source bundle (.tar.gz), build a Docker image in the background."""
+    _validate_server_id(deployment_id)
+
+    # Stream to a temp file so large bundles don't sit in memory during upload.
+    fd, tmp_name = tempfile.mkstemp(prefix=f"upload-{deployment_id}-", suffix=".tar.gz")
+    total_size = 0
+    try:
+        with os.fdopen(fd, "wb") as buffer:
+            while chunk := await file.read(1024 * 1024):
+                total_size += len(chunk)
+                if total_size > MAX_UPLOAD_SIZE:
+                    raise HTTPException(status_code=413, detail=f"Source bundle too large (max {MAX_UPLOAD_SIZE // 1024 // 1024}MB)")
+                buffer.write(chunk)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    payload = BuildUploadPayload(
+        deployment_kind=deployment_kind,
+        internal_port=internal_port,
+        install_command=install_command or None,
+        build_command=build_command or None,
+        start_command=start_command or None,
+        output_directory=output_directory or None,
+        runtime_version=runtime_version or None,
+    )
+    background_tasks.add_task(_run_upload_build, deployment_id, tmp_name, payload)
+    return {"status": "accepted"}
 
 
 

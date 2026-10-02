@@ -11,6 +11,7 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.core.security import TokenError, decode_token
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import User
+from blockhost_backend.services.pat_service import PAT_PREFIX, authenticate_pat
 from blockhost_backend.services.rate_limit import check_rate_limit
 
 
@@ -29,6 +30,13 @@ def get_current_user(
         payload = decode_token(raw_token, expected_type="access")
         user_id = uuid.UUID(payload["sub"])
     except (TokenError, ValueError):
+        # Not a valid JWT — personal access tokens (bh_pat_...) share the
+        # Bearer slot for CLI/CI usage; anything else is rejected.
+        if raw_token.startswith(PAT_PREFIX):
+            pat_user = authenticate_pat(db, raw_token)
+            if pat_user is not None:
+                db.commit()
+                return pat_user
         raise HTTPException(status_code=401, detail="Invalid access token")
     user = db.get(User, user_id)
     if user is None or user.deleted_at is not None:

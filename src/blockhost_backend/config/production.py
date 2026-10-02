@@ -37,13 +37,11 @@ def validate_production_settings(settings: Settings) -> None:
     if not settings.smtp_host or not (settings.smtp_from_email or settings.smtp_user):
         errors.append("SMTP_HOST and SMTP_FROM_EMAIL/SMTP_USER must be set for email verification")
 
-    if settings.billing_provider == "razorpay":
-        if not settings.razorpay_key_id or settings.razorpay_key_id.startswith("change-me"):
-            errors.append("RAZORPAY_KEY_ID must be set for live billing")
-        if not settings.razorpay_key_secret or settings.razorpay_key_secret.startswith("change-me"):
-            errors.append("RAZORPAY_KEY_SECRET must be set for live billing")
-        if not settings.razorpay_webhook_secret or settings.razorpay_webhook_secret.startswith("change-me"):
-            errors.append("RAZORPAY_WEBHOOK_SECRET must be set for live billing")
+    # Billing is Paddle-only. Validate Paddle credentials in production.
+    if not settings.paddle_api_key or settings.paddle_api_key.startswith("change-me"):
+        errors.append("PADDLE_API_KEY must be set for live billing")
+    if not settings.paddle_webhook_secret or settings.paddle_webhook_secret.startswith("change-me"):
+        errors.append("PADDLE_WEBHOOK_SECRET must be set for live billing")
 
     if settings.cors_origins.strip() == "*":
         errors.append("CORS_ORIGINS must list explicit origins in production (not '*')")

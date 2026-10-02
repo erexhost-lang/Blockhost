@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from google.oauth2 import id_token
@@ -31,12 +31,14 @@ from blockhost_backend.core.security import (
     verify_password,
 )
 from blockhost_backend.database.db import get_db
-from blockhost_backend.database.schema import BlockcoinReason, BlockcoinTransaction, User, utcnow
+from blockhost_backend.database.schema import BlockcoinReason, BlockcoinTransaction, PersonalAccessToken, User, utcnow
 from blockhost_backend.services.email import send_verification_email
+from blockhost_backend.services.pat_service import generate_pat
 from blockhost_backend.services.auth_tokens import (
     issue_refresh_token,
     revoke_all_refresh_tokens,
     revoke_refresh_token,
+    rotate_refresh_token,
     validate_refresh_token,
 )
 from blockhost_backend.utils import generate_referrer_code
@@ -63,6 +65,7 @@ def _user_out(user: User) -> UserOut:
         id=user.id,
         email=user.email,
         nickname=user.nickname,
+        name=user.nickname,
         referrer_code=user.referrer_code,
         blockcoin_balance=user.blockcoin_balance,
         email_verified=user.email_verified_at is not None,
@@ -242,11 +245,14 @@ def resend_verification(
 def refresh(payload: RefreshRequest, db: Session = Depends(get_db)) -> dict:
     settings = get_settings()
     try:
-        user = validate_refresh_token(db=db, token=payload.refresh_token)
+        user, new_refresh = rotate_refresh_token(db=db, token=payload.refresh_token)
     except TokenError:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
+    db.commit()
     new_access = create_access_token(subject=str(user.id), expires_seconds=settings.jwt_access_token_expire_seconds)
-    return {"access_token": new_access}
+    # The presented refresh token was revoked and replaced (rotation): a
+    # replayed token now fails validation instead of silently extending access.
+    return {"access_token": new_access, "refresh_token": new_refresh}
 
 
 @router.post("/logout")
@@ -264,6 +270,12 @@ def logout_all(
     count = revoke_all_refresh_tokens(db=db, user_id=user.id)
     db.commit()
     return {"status": "ok", "revoked": count}
+
+
+@router.get("/me", response_model=UserOut)
+def me(user: User = Depends(get_current_user)) -> UserOut:
+    """Shared identity profile for Trivia, Tiaga, and Blockhost dashboards."""
+    return _user_out(user)
 
 
 class GoogleLoginRequest(BaseModel):
@@ -358,3 +370,84 @@ def google_login(
     db.commit()
     db.refresh(user)
     return response
+
+
+# ---------------------------------------------------------------------------
+# Personal access tokens (CLI/CI — used by Tiaga headless mode)
+# ---------------------------------------------------------------------------
+
+class PATCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class PATOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    token_prefix: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    last_used_at: datetime | None = None
+    revoked_at: datetime | None = None
+
+
+@router.post("/tokens", status_code=status.HTTP_201_CREATED)
+def create_pat(
+    payload: PATCreateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Create a personal access token. The raw `bh_pat_...` value is returned
+    exactly once — only its SHA-256 hash is stored."""
+    raw, prefix, token_hash = generate_pat()
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(days=payload.expires_in_days)
+        if payload.expires_in_days
+        else None
+    )
+    row = PersonalAccessToken(
+        user_id=user.id,
+        name=payload.name,
+        token_prefix=prefix,
+        token_hash=token_hash,
+        expires_at=expires_at,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {
+        "id": str(row.id),
+        "name": row.name,
+        "token": raw,
+        "token_prefix": row.token_prefix,
+        "created_at": row.created_at,
+        "expires_at": row.expires_at,
+        "note": "Store this token now — it is not retrievable later. Use it as a Bearer token or via `tiaga deploy --token`.",
+    }
+
+
+@router.get("/tokens", response_model=list[PATOut])
+def list_pats(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[PersonalAccessToken]:
+    return db.execute(
+        select(PersonalAccessToken)
+        .where(PersonalAccessToken.user_id == user.id)
+        .order_by(PersonalAccessToken.created_at.desc())
+    ).scalars().all()
+
+
+@router.delete("/tokens/{token_id}")
+def revoke_pat(
+    token_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    row = db.get(PersonalAccessToken, token_id)
+    if row is None or row.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Token not found")
+    if row.revoked_at is None:
+        row.revoked_at = utcnow()
+        db.commit()
+    return {"status": "revoked", "id": str(row.id)}

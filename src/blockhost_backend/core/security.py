@@ -67,7 +67,12 @@ def decode_token(token: str, *, expected_type: str) -> dict:
         payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
     except JWTError as e:
         raise TokenError("Invalid token") from e
-    if payload.get("type") != expected_type:
+    # Accept legacy Trivia tokens that omit `type` as access tokens so one JWT
+    # secret can unify Blockhost + Trivia during the identity migration.
+    token_type = payload.get("type")
+    if token_type is None and expected_type == "access":
+        token_type = "access"
+    if token_type != expected_type:
         raise TokenError("Invalid token type")
     if not payload.get("sub"):
         raise TokenError("Missing subject")
