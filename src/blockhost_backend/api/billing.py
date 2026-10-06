@@ -35,6 +35,7 @@ from blockhost_backend.database.schema import (
     utcnow,
 )
 from blockhost_backend.services.provisioning import provision_resource, suspend_resource
+from blockhost_backend.services.agent_client import dispatch_task
 
 logger = logging.getLogger(__name__)
 
@@ -318,7 +319,7 @@ async def paddle_webhook(
             _suspend_resource_state(resource, resource_type)
             # Stop the physical container / unroute so canceled users do not keep burning compute.
             if resource_type != "platform":
-                background_tasks.add_task(suspend_resource, resource_type, resource_id)
+                dispatch_task("blockhost_backend.worker.tasks.suspend_resource", resource_type, resource_id)
         else:
             platform_plan_id = _resolve_platform_plan_id(custom_data)
             if not sub:
@@ -359,7 +360,7 @@ async def paddle_webhook(
                                 server_id=resource_id if resource_type == "minecraft_server" else None,
                             )
                         )
-                        background_tasks.add_task(provision_resource, resource_type, resource_id)
+                        dispatch_task("blockhost_backend.worker.tasks.provision_resource", resource_type, resource_id)
             else:
                 was_active = sub.status == BillingSubscriptionStatus.active
                 sub.status = BillingSubscriptionStatus.active
@@ -369,7 +370,7 @@ async def paddle_webhook(
                 if resource_type == "platform" and platform_plan_id:
                     sub.platform_plan_id = platform_plan_id
                 if not was_active and resource_type != "platform":
-                    background_tasks.add_task(provision_resource, resource_type, resource_id)
+                    dispatch_task("blockhost_backend.worker.tasks.provision_resource", resource_type, resource_id)
 
         db.commit()
 
@@ -543,7 +544,7 @@ async def paddle_webhook(
             )
 
         if resource_type != "platform":
-            background_tasks.add_task(provision_resource, resource_type, resource_id)
+            dispatch_task("blockhost_backend.worker.tasks.provision_resource", resource_type, resource_id)
         db.commit()
 
     else:

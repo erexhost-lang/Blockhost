@@ -1,0 +1,17 @@
+# Example: reverse-proxy Blockhost Studio through the production Caddy.
+#
+# This file is NOT imported (the Caddyfile only imports *.caddy).
+# Copy it to studio.caddy, and set BOTH vars in deploy/.env first:
+#
+#   STUDIO_DOMAIN=studio.yourdomain.com
+#   STUDIO_UPSTREAM=172.17.0.1:8001
+#
+# STUDIO_UPSTREAM is the address where the Studio backend listens as seen from
+# the caddy container — the docker0 bridge IP when Studio runs on the host
+# (docker network inspect bridge | grep Gateway), or a service name when it
+# runs as a container on the frontend network.
+
+{$STUDIO_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy {$STUDIO_UPSTREAM}
+}

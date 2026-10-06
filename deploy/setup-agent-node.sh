@@ -48,10 +48,11 @@ if [ ! -f /etc/blockhost-agent.env ]; then
 
 # Token used by this agent to register/heartbeat with the control plane.
 # If you pre-register the node, use the one-time agent_token returned by /api/nodes/register.
-AGENT_TOKEN=REPLACE_WITH_YOUR_SHARED_SECRET_TOKEN
+# Per-node token from Control Plane (Admin → Nodes → pre-register / rotate).
+AGENT_TOKEN=REPLACE_WITH_YOUR_PER_NODE_AGENT_TOKEN
 
 # Token accepted for control-plane HTTP actions (provision/start/stop/files).
-# MUST match WORKER_AGENT_TOKEN in the Control Plane's deploy/.env.
+# Optional: only needed if the node predates per-node tokens.
 CONTROL_AGENT_TOKEN=REPLACE_WITH_CONTROL_PLANE_WORKER_AGENT_TOKEN
 
 # A human-readable name for this node (shown in admin panel)

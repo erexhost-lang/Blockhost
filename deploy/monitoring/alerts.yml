@@ -1,0 +1,44 @@
+# Alert pack (HA.md §6). Every rule fires only on signals the platforms emit.
+groups:
+  - name: blockhost-availability
+    rules:
+      - alert: BlockhostAPIDown
+        expr: up{job="blockhost-api"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Blockhost API unreachable"
+      - alert: StudioAPIDown
+        expr: up{job="blockhost-studio"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Studio backend/preview unreachable"
+      - alert: High5xxRate
+        expr: |
+          sum(rate(blockhost_http_requests_total{status=~"5.."}[5m])) by (job)
+            / clamp_min(sum(rate(blockhost_http_requests_total[5m])) by (job), 0.001) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: ">5% 5xx on {{ $labels.job }} for 5m"
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum(rate(blockhost_http_request_duration_seconds_bucket[10m])) by (le, job)) > 2
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 latency above 2s on {{ $labels.job }}"
+      - alert: TaskDeadLettered
+        expr: increase(blockhost_failed_jobs_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Celery task(s) dead-lettered — inspect /api/admin/failed-jobs"
+      - alert: Studio5xxRate
+        expr: |
+          sum(rate(studio_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(studio_http_requests_total[5m])), 0.001) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: ">5% 5xx on Studio for 5m"

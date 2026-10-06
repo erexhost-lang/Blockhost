@@ -122,8 +122,8 @@ runtime_binaries/
 # Frontend
 blockhost-admin/node_modules
 blockhost-admin/dist
-blockhost-website/
-blockhost-website/
+website/.next/
+website/node_modules/
 flutter_client/build
 flutter_client/.dart_tool
 

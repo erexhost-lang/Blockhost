@@ -1,0 +1,6 @@
+# Blockhost Studio behind the production Caddy (values from deploy/.env).
+
+{$STUDIO_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy {$STUDIO_UPSTREAM}
+}

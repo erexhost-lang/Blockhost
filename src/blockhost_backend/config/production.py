@@ -28,8 +28,25 @@ def validate_production_settings(settings: Settings) -> None:
     if settings.jwt_secret_key in _FORBIDDEN_SECRETS or len(settings.jwt_secret_key) < 32:
         errors.append("JWT_SECRET_KEY must be set to a strong secret (32+ characters)")
 
+    if not settings.jwt_private_key:
+        errors.append(
+            "JWT_PRIVATE_KEY must be set (RS256 ecosystem signing). Generate with: "
+            "openssl genrsa -out jwt_private.pem 2048 && openssl rsa -in jwt_private.pem "
+            "-pubout -out jwt_public.pem"
+        )
+
     if settings.worker_agent_token in _FORBIDDEN_SECRETS or len(settings.worker_agent_token) < 32:
         errors.append("WORKER_AGENT_TOKEN must be set to a strong secret (32+ characters)")
+
+    if settings.internal_api_token in _FORBIDDEN_SECRETS or len(settings.internal_api_token) < 32:
+        errors.append("INTERNAL_API_TOKEN must be set to a strong secret (32+ characters) "
+                      "for the ecosystem internal APIs (credits spend, server wake)")
+    elif settings.internal_api_token == settings.worker_agent_token:
+        import logging
+        logging.getLogger(__name__).warning(
+            "INTERNAL_API_TOKEN equals WORKER_AGENT_TOKEN; use separate credentials so "
+            "nodes and ecosystem products cannot impersonate each other."
+        )
 
     if not os.environ.get("DB_ENCRYPTION_KEY"):
         errors.append("DB_ENCRYPTION_KEY must be set to a stable Fernet key in production")

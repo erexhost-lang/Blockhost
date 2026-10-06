@@ -14,6 +14,7 @@ from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import Server, User, Node
 from blockhost_backend.api.schemas import FileInfo, FileWriteRequest
 from blockhost_backend.config.config_manager import get_settings
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 from blockhost_backend.minecraft.java_compat import is_java_flavor
 from blockhost_backend.services.system_health import (
     DiskProtectionError,
@@ -237,11 +238,11 @@ def _validate_safe_path(
 
 # --- PROXY HELPERS ---
 def _get_agent_url(node: Node, server_id: str, endpoint: str) -> str:
-    return f"http://{node.ip_address}:{node.agent_port}/agent/servers/{server_id}/files/{endpoint}"
+    return f"{agent_base_url(node)}/agent/servers/{server_id}/files/{endpoint}"
 
 def _proxy_get(node: Node, server_id: str, endpoint: str, params: dict):
     url = _get_agent_url(node, server_id, endpoint)
-    headers = {"Authorization": f"Bearer {get_settings().worker_agent_token}"}
+    headers = agent_headers(node)
     with httpx.Client() as client:
         resp = client.get(url, params=params, headers=headers, timeout=60.0)
         if resp.status_code >= 400:
@@ -250,7 +251,7 @@ def _proxy_get(node: Node, server_id: str, endpoint: str, params: dict):
 
 def _proxy_put(node: Node, server_id: str, endpoint: str, params: dict, json_data: dict):
     url = _get_agent_url(node, server_id, endpoint)
-    headers = {"Authorization": f"Bearer {get_settings().worker_agent_token}"}
+    headers = agent_headers(node)
     with httpx.Client() as client:
         resp = client.put(url, params=params, json=json_data, headers=headers, timeout=60.0)
         if resp.status_code >= 400:
@@ -259,7 +260,7 @@ def _proxy_put(node: Node, server_id: str, endpoint: str, params: dict, json_dat
 
 def _proxy_delete(node: Node, server_id: str, endpoint: str, params: dict):
     url = _get_agent_url(node, server_id, endpoint)
-    headers = {"Authorization": f"Bearer {get_settings().worker_agent_token}"}
+    headers = agent_headers(node)
     with httpx.Client() as client:
         resp = client.delete(url, params=params, headers=headers, timeout=60.0)
         if resp.status_code >= 400:
@@ -413,8 +414,8 @@ def download_file(
         if node:
             _validate_file_policy_path(path, policy)
             url = _get_agent_url(node, str(server.id), "download")
-            headers = {"Authorization": f"Bearer {get_settings().worker_agent_token}"}
-            client = httpx.Client()
+            headers = agent_headers(node)
+            client = httpx.Client(**agent_verify_kwargs())
             req = client.build_request("GET", url, params=_agent_policy_params(policy, {"path": path}), headers=headers)
             resp = client.send(req, stream=True)
             if resp.status_code >= 400:
@@ -458,8 +459,8 @@ async def upload_file(
         if node:
             _validate_file_policy_path(path, policy, allow_root_file=False)
             url = _get_agent_url(node, str(server.id), "upload")
-            headers = {"Authorization": f"Bearer {get_settings().worker_agent_token}"}
-            async with httpx.AsyncClient() as client:
+            headers = agent_headers(node)
+            async with httpx.AsyncClient(**agent_verify_kwargs()) as client:
                 files_payload = {"file": (file.filename, file.file, file.content_type)}
                 resp = await client.post(url, params=_agent_policy_params(policy, {"path": path}), headers=headers, files=files_payload, timeout=300.0)
                 if resp.status_code >= 400:

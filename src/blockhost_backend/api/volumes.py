@@ -7,15 +7,16 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 import httpx
 
-from blockhost_backend.api.deps import get_current_user
+from blockhost_backend.api.deps import get_current_user, api_rate_limit
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import AppDeployment, DeploymentState, User
 from blockhost_backend.services.s3_storage import list_s3_objects
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/apps", tags=["app_volumes"])
+router = APIRouter(dependencies=[Depends(api_rate_limit)], prefix="/api/apps", tags=["app_volumes"])
 
 def _get_app(db: Session, deployment_id: uuid.UUID, user: User) -> AppDeployment:
     app_dep = db.get(AppDeployment, deployment_id)
@@ -43,7 +44,7 @@ def get_volume_info(
     try:
         settings = get_settings()
         agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{app_dep.id}/volume-size"
-        resp = httpx.get(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+        resp = httpx.get(agent_url, headers=agent_headers(node), timeout=10.0)
         resp.raise_for_status()
         size_bytes = resp.json().get("size_bytes", 0)
         return {"size_bytes": size_bytes, "size_mb": size_bytes // (1024 * 1024)}
@@ -122,7 +123,7 @@ def create_volume_snapshot(
         resp = httpx.post(
             agent_url, 
             json={"s3_key": s3_key},
-            headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, 
+            headers=agent_headers(node), 
             timeout=300.0
         )
         resp.raise_for_status()
@@ -156,7 +157,7 @@ def restore_volume_snapshot(
         resp = httpx.post(
             agent_url, 
             json={"s3_key": payload.s3_key},
-            headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, 
+            headers=agent_headers(node), 
             timeout=300.0
         )
         resp.raise_for_status()

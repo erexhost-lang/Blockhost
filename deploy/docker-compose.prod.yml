@@ -1,5 +1,9 @@
 # Production stack: Postgres + Redis + API + background worker + Caddy reverse proxy.
 # Bedrock servers run on the host (systemd) or on separate agent nodes — not inside these containers.
+#
+# Network layout: `backend` carries postgres/redis/worker/migrate and is never
+# published to the host. Only caddy publishes ports (80/443); api joins both
+# networks so caddy can reach it over `frontend`.
 
 services:
   postgres:
@@ -7,13 +11,27 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: blockhost
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-postgres}
+      # Required. Generate: openssl rand -hex 24
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
       POSTGRES_DB: blockhost
-      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    # NOTE: POSTGRES_HOST_AUTH_METHOD only takes effect when the data volume is
+    # first initialized. If this volume was created back when `trust` was set,
+    # fix it once on the live volume:
+    #   docker compose -f docker-compose.prod.yml exec postgres \
+    #     psql -U blockhost -d blockhost -c "ALTER USER blockhost PASSWORD '<password from .env>';"
+    #   docker compose -f docker-compose.prod.yml exec postgres sed -i \
+    #     -e 's/^host\s\+all\s\+all\s\+127\.0\.0\.1\/32\s\+trust/host all all 127.0.0.1\/32 scram-sha-256/' \
+    #     -e 's/^host\s\+all\s\+all\s\+::1\/128\s\+trust/host all all ::1\/128 scram-sha-256/' \
+    #     /var/lib/postgresql/data/pg_hba.conf
+    #   docker compose -f docker-compose.prod.yml restart postgres
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    ports:
-      - "0.0.0.0:5432:5432"
+    # Admin access from the host only, over SSH — never bind 0.0.0.0:
+    # ports:
+    #   - "127.0.0.1:5432:5432"
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U blockhost -d blockhost"]
       interval: 30s
@@ -28,11 +46,33 @@ services:
     command: redis-server --save "" --appendonly no --maxmemory 64mb --maxmemory-policy allkeys-lru
     volumes:
       - redis_data:/data
+    networks:
+      - backend
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 30s
       timeout: 3s
       retries: 5
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    # One-shot: applies alembic migrations (entrypoint gates on RUN_MIGRATIONS)
+    # then exits. api and worker wait for it, so exactly one process migrates.
+    restart: "no"
+    command: ["sh", "-c", "echo 'Alembic migrations applied'"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/blockhost
+      PRODUCTION_MODE: "true"
+      RUN_MIGRATIONS: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
 
   api:
     build:
@@ -43,23 +83,28 @@ services:
       uvicorn blockhost_backend.main:app
       --host 0.0.0.0
       --port 8000
-      --workers 1
+      --workers ${API_WORKERS:-2}
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:-change-me-postgres}@postgres:5432/blockhost
+      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/blockhost
       REDIS_URL: redis://redis:6379/0
       PRODUCTION_MODE: "true"
-      BACKGROUND_WORKERS_IN_API: "true"
+      LOG_FORMAT: "json"
     volumes:
+      # Source is baked into the image (no ../src mounts) so the running image
+      # is always an immutable, tested build.
       - bedrock_data:/app/data
-      - ../alembic:/app/alembic:ro
-      - ../src:/app/src:ro
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - frontend
+      - backend
     healthcheck:
       # /ping is a zero-DB lightweight endpoint; /health is reserved for deep monitoring.
       test: ["CMD", "curl", "-f", "http://localhost:8000/ping"]
@@ -77,20 +122,21 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:-change-me-postgres}@postgres:5432/blockhost
+      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/blockhost
       REDIS_URL: redis://redis:6379/0
       PRODUCTION_MODE: "true"
+      LOG_FORMAT: "json"
     volumes:
       - bedrock_data:/app/data
-      - ../alembic:/app/alembic:ro
-      - ../src:/app/src:ro
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      api:
-        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - backend
 
   caddy:
     image: caddy:2-alpine
@@ -100,6 +146,7 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-extras:/etc/caddy/extras:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
@@ -107,6 +154,14 @@ services:
         condition: service_healthy
     environment:
       DOMAIN: ${DOMAIN:-localhost}
+      STUDIO_DOMAIN: ${STUDIO_DOMAIN:-}
+      STUDIO_UPSTREAM: ${STUDIO_UPSTREAM:-}
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
 
 volumes:
   postgres_data:

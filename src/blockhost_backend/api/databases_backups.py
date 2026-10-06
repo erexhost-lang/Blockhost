@@ -10,6 +10,7 @@ from blockhost_backend.database.schema import DatabaseInstance, Node, Project, U
 from blockhost_backend.api.deps import get_current_user
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.services.s3_storage import list_s3_objects
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,7 @@ def trigger_backup(db_id: uuid.UUID, db: Session = Depends(get_db), user: User =
         with httpx.Client(timeout=300.0) as client:
             resp = client.post(
                 agent_url,
-                headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                headers=agent_headers(node),
                 json=payload
             )
             resp.raise_for_status()
@@ -114,7 +115,7 @@ def restore_backup(db_id: uuid.UUID, backup_id: str, db: Session = Depends(get_d
         with httpx.Client(timeout=600.0) as client:
             resp = client.post(
                 agent_url,
-                headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                headers=agent_headers(node),
                 json=payload
             )
             resp.raise_for_status()

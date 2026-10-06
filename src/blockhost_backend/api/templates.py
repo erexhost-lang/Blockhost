@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from blockhost_backend.api.deps import get_current_user
+from blockhost_backend.api.deps import get_current_user, api_rate_limit
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import (
     AppDeployment,
@@ -22,10 +22,11 @@ from blockhost_backend.database.schema import (
 )
 from blockhost_backend.services.provisioning import provision_resource
 from blockhost_backend.services.node_capacity import select_best_node
+from blockhost_backend.services.agent_client import dispatch_task
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/templates", tags=["templates"])
+router = APIRouter(dependencies=[Depends(api_rate_limit)], prefix="/api/templates", tags=["templates"])
 
 
 class TemplateDef(BaseModel):
@@ -186,7 +187,7 @@ def deploy_template(
         db.commit()
         db.refresh(db_instance)
         
-        background_tasks.add_task(provision_resource, "database_instance", str(db_instance.id))
+        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "database_instance", str(db_instance.id))
         return {"status": "created", "id": db_instance.id, "type": "database"}
         
     else:
@@ -229,5 +230,5 @@ def deploy_template(
         db.commit()
         db.refresh(dep)
         
-        background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
+        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(dep.id))
         return {"status": "created", "id": dep.id, "type": "app"}

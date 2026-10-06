@@ -1,0 +1,49 @@
+# Observability stack: Prometheus + Grafana.
+#   docker compose -f deploy/monitoring/docker-compose.monitoring.yml up -d
+#
+# Joins the production `backend` network (created by docker-compose.prod.yml as
+# <project>_backend) so it can scrape api:8000 directly. Studio targets are set
+# via STUDIO_TARGETS env (host IP on your VPN).
+
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    environment:
+      - STUDIO_TARGETS=${STUDIO_TARGETS:-host.docker.internal:8000}
+    networks:
+      - backend
+      - monitoring
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  grafana:
+    image: grafana/grafana:latest
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?set GRAFANA_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+    networks:
+      - monitoring
+    ports:
+      - "127.0.0.1:3001:3000"
+
+networks:
+  backend:
+    external: true
+    name: ${BACKEND_NETWORK:-blockhost_backend}
+  monitoring:
+
+volumes:
+  prometheus_data:
+  grafana_data:

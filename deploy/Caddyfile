@@ -1,9 +1,21 @@
-blockhost.nx.kg, api.blockhost.nx.kg {
+# Domains come from deploy/.env via compose (caddy service environment).
+{$DOMAIN} {
 	encode zstd gzip
+	# /metrics is for internal Prometheus scraping only — never from the edge.
+	@internal_metrics path /metrics
+	respond @internal_metrics 403
 	reverse_proxy api:8000
 }
 
-trivia.ryzn.pro {
+api.{$DOMAIN} {
 	encode zstd gzip
-	reverse_proxy 172.17.0.1:8001
+	@internal_metrics path /metrics
+	respond @internal_metrics 403
+	reverse_proxy api:8000
 }
+
+# Optional extra sites (e.g. Blockhost Studio behind the same Caddy).
+# Opt in by copying caddy-extras/studio.caddy.example to caddy-extras/studio.caddy
+# and setting STUDIO_DOMAIN / STUDIO_UPSTREAM in deploy/.env.
+# A glob that matches no files is ignored, so this is safe when empty.
+import /etc/caddy/extras/*.caddy

@@ -31,6 +31,8 @@ from blockhost_backend.services.migration_guards import (
 )
 from blockhost_backend.services.s3_storage import delete_migration_snapshot, require_s3_configured
 from blockhost_backend.orchestrator.resources import get_effective_server_resource_limits
+from blockhost_backend.services.agent_client import agent_base_url
+from blockhost_backend.services.node_auth import agent_bearer
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +41,8 @@ router = APIRouter(prefix="/api/servers", tags=["servers"])
 
 def _agent_for_node(node: Node) -> AgentRuntime:
     """Build an AgentRuntime pointing at the given node."""
-    token = get_settings().worker_agent_token
-    base = f"http://{node.ip_address}:{node.agent_port}"
+    token = agent_bearer(node)
+    base = agent_base_url(node)
     return AgentRuntime(agent_base_url=base, agent_token=token)
 
 

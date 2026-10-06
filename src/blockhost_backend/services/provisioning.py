@@ -22,6 +22,7 @@ from blockhost_backend.database.schema import (
 )
 from blockhost_backend.orchestrator.lifecycle_manager import get_server_lifecycle_orchestrator
 from blockhost_backend.services.node_capacity import select_best_node
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +124,7 @@ def _wait_for_agent_build(
             with httpx.Client(timeout=10.0) as client:
                 resp = client.get(
                     status_url,
-                    headers={"Authorization": f"Bearer {settings.worker_agent_token}"}
+                    headers=agent_headers(node)
                 )
                 resp.raise_for_status()
                 status_data = resp.json()
@@ -204,7 +205,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
             with httpx.Client(timeout=10.0) as client:
                 resp = client.post(
                     build_url,
-                    headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                    headers=agent_headers(node),
                     json=build_payload
                 )
                 resp.raise_for_status()
@@ -232,7 +233,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                     with httpx.Client(timeout=60.0) as client:
                         resp = client.post(
                             build_url,
-                            headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                            headers=agent_headers(node),
                             files={"file": (bundle_path.name, bundle_fh, "application/gzip")},
                             data=build_data,
                         )
@@ -269,7 +270,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
         with httpx.Client(timeout=300.0) as client: # Generous timeout for docker pull
             resp = client.post(
                 agent_url,
-                headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                headers=agent_headers(node),
                 json=payload
             )
             resp.raise_for_status()
@@ -412,7 +413,7 @@ def _provision_database_instance(db: Session, database_id: uuid.UUID) -> None:
         with httpx.Client(timeout=300.0) as client:
             resp = client.post(
                 agent_url,
-                headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                headers=agent_headers(node),
                 json=payload,
             )
             resp.raise_for_status()
@@ -472,7 +473,7 @@ def _suspend_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
             if node and node.ip_address:
                 settings = get_settings()
                 agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
-                httpx.post(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
                 logger.info("Successfully dispatched stop to agent node %s for deployment %s", node.id, dep.id)
         except Exception as e:
             logger.error("Failed to stop app deployment %s on agent: %s", dep.id, e)
@@ -491,7 +492,7 @@ def _suspend_database_instance(db: Session, database_id: uuid.UUID) -> None:
             if node and node.ip_address:
                 settings = get_settings()
                 agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_instance.id}/stop"
-                httpx.post(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
                 logger.info("Successfully dispatched stop to agent node %s for database %s", node.id, db_instance.id)
         except Exception as e:
             logger.error("Failed to stop database %s on agent: %s", db_instance.id, e)

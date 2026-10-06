@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import re
 import stat as _stat
 import tarfile
@@ -29,20 +30,23 @@ from fastapi import (
     File,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 import shutil
 
 from blockhost_backend.api.files import download_file
+from blockhost_backend.observability import (
+    AGENT_MANAGED_CONTAINERS,
+    AGENT_MANAGED_SERVERS,
+    configure_logging,
+    metrics_response,
+)
 from blockhost_backend.runtime.systemd_runtime import SystemdRuntime
 from blockhost_backend.runtime.docker_runtime import DockerRuntime
 from blockhost_backend.runtime.interface import RuntimeStartRequest
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+configure_logging(os.environ.get("LOG_FORMAT", "text"))
 logger = logging.getLogger("blockhost_agent")
 
 app = FastAPI(title="BlockHost Node Agent")
@@ -52,7 +56,21 @@ security = HTTPBearer()
 # Configuration
 # ---------------------------------------------------------------------------
 
-AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "change-me-in-dev")
+def _load_agent_token() -> str:
+    """Per-node token: env first, then the provisioned token file."""
+    env = os.environ.get("AGENT_TOKEN", "").strip()
+    if env and env != "change-me-in-dev":
+        return env
+    token_file = Path(os.environ.get("AGENT_TOKEN_FILE", "/etc/blockhost/agent_token"))
+    try:
+        if token_file.is_file():
+            return token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return env or "change-me-in-dev"
+
+
+AGENT_TOKEN = _load_agent_token()
 CONTROL_AGENT_TOKEN = os.environ.get("CONTROL_AGENT_TOKEN", AGENT_TOKEN)
 NODE_NAME = os.environ.get("NODE_NAME", "laptop-worker-1")
 NODE_PUBLIC_IP = os.environ.get("NODE_PUBLIC_IP", "").strip()
@@ -92,84 +110,90 @@ _background_tasks: set[asyncio.Task] = set()
 _deployment_health: dict[str, dict] = {}
 # Structure: { deployment_id: { "status": "healthy"|"unhealthy"|"crash_loop", "restart_count": 0, "last_healthy_at": None, "consecutive_failures": 0 } }
 
+def _run_health_checks() -> None:
+    """One synchronous pass of deployment health checks (runs in a worker thread)."""
+    containers = docker_runtime.list_managed_containers()
+    for c in containers:
+        dep_id = c.get("deployment_id")
+        if not dep_id or c.get("state") != "running":
+            continue
+
+        # Initialize tracking
+        if dep_id not in _deployment_health:
+            _deployment_health[dep_id] = {
+                "status": "unknown",
+                "restart_count": 0,
+                "last_healthy_at": None,
+                "consecutive_failures": 0,
+            }
+
+        health = _deployment_health[dep_id]
+
+        # Try to check health via docker inspect
+        try:
+            container_obj = docker_runtime.client.containers.get(c["name"])
+            container_obj.reload()
+            state = container_obj.attrs.get("State", {})
+
+            if state.get("Running"):
+                restart_count = int(state.get("RestartCount", 0))
+                health["restart_count"] = restart_count
+
+                # Check if restart count spiked (crash-loop detection)
+                if restart_count > 3:
+                    health["consecutive_failures"] += 1
+                    if health["consecutive_failures"] >= 3:
+                        health["status"] = "crash_loop"
+                        logger.warning("Deployment %s detected as crash-looping (%d restarts)", dep_id, restart_count)
+                        # Stop the container to prevent resource waste
+                        try:
+                            docker_runtime.stop_deployment(dep_id)
+                        except Exception:
+                            pass
+                        continue
+                    else:
+                        health["status"] = "unhealthy"
+                else:
+                    health["status"] = "healthy"
+                    health["consecutive_failures"] = 0
+                    health["last_healthy_at"] = datetime.now(timezone.utc).isoformat()
+
+                    # Quota enforcement: check storage limit
+                    storage_limit_str = container_obj.labels.get("blockhost.storage_limit_mb")
+                    if storage_limit_str:
+                        try:
+                            storage_limit_mb = int(storage_limit_str)
+                            dep_dir = (DEPLOYMENTS_ROOT_DIR / dep_id).resolve()
+                            if dep_dir.is_relative_to(DEPLOYMENTS_ROOT_DIR.resolve()) and dep_dir.exists():
+                                import subprocess
+                                result = subprocess.run(["du", "-sb", str(dep_dir)], capture_output=True, text=True, check=True)
+                                bytes_str = result.stdout.split()[0]
+                                disk_usage_mb = int(bytes_str) // (1024 * 1024)
+                                if disk_usage_mb > storage_limit_mb:
+                                    health["status"] = "quota_exceeded"
+                                    logger.warning("Deployment %s exceeded storage quota (%d MB > %d MB). Stopping.", dep_id, disk_usage_mb, storage_limit_mb)
+                                    try:
+                                        docker_runtime.stop_deployment(dep_id)
+                                    except Exception:
+                                        pass
+                        except Exception as e:
+                            logger.debug("Failed to check storage quota for %s: %s", dep_id, e)
+            else:
+                health["status"] = "unhealthy"
+                health["consecutive_failures"] += 1
+        except Exception as e:
+            health["status"] = "unhealthy"
+            health["consecutive_failures"] += 1
+
+
 async def _health_check_loop() -> None:
     """Background loop that checks health of all running deployment containers every 30s."""
     while True:
         await asyncio.sleep(30)
         try:
-            containers = docker_runtime.list_managed_containers()
-            for c in containers:
-                dep_id = c.get("deployment_id")
-                if not dep_id or c.get("state") != "running":
-                    continue
-                
-                # Initialize tracking
-                if dep_id not in _deployment_health:
-                    _deployment_health[dep_id] = {
-                        "status": "unknown",
-                        "restart_count": 0,
-                        "last_healthy_at": None,
-                        "consecutive_failures": 0,
-                    }
-                
-                health = _deployment_health[dep_id]
-                
-                # Try to check health via docker inspect
-                try:
-                    container_obj = docker_runtime.client.containers.get(c["name"])
-                    container_obj.reload()
-                    state = container_obj.attrs.get("State", {})
-                    
-                    if state.get("Running"):
-                        restart_count = int(state.get("RestartCount", 0))
-                        health["restart_count"] = restart_count
-                        
-                        # Check if restart count spiked (crash-loop detection)
-                        if restart_count > 3:
-                            health["consecutive_failures"] += 1
-                            if health["consecutive_failures"] >= 3:
-                                health["status"] = "crash_loop"
-                                logger.warning("Deployment %s detected as crash-looping (%d restarts)", dep_id, restart_count)
-                                # Stop the container to prevent resource waste
-                                try:
-                                    docker_runtime.stop_deployment(dep_id)
-                                except Exception:
-                                    pass
-                                continue
-                            else:
-                                health["status"] = "unhealthy"
-                        else:
-                            health["status"] = "healthy"
-                            health["consecutive_failures"] = 0
-                            health["last_healthy_at"] = datetime.now(timezone.utc).isoformat()
-                            
-                            # Quota enforcement: check storage limit
-                            storage_limit_str = container_obj.labels.get("blockhost.storage_limit_mb")
-                            if storage_limit_str:
-                                try:
-                                    storage_limit_mb = int(storage_limit_str)
-                                    dep_dir = (DEPLOYMENTS_ROOT_DIR / dep_id).resolve()
-                                    if dep_dir.is_relative_to(DEPLOYMENTS_ROOT_DIR.resolve()) and dep_dir.exists():
-                                        import subprocess
-                                        result = subprocess.run(["du", "-sb", str(dep_dir)], capture_output=True, text=True, check=True)
-                                        bytes_str = result.stdout.split()[0]
-                                        disk_usage_mb = int(bytes_str) // (1024 * 1024)
-                                        if disk_usage_mb > storage_limit_mb:
-                                            health["status"] = "quota_exceeded"
-                                            logger.warning("Deployment %s exceeded storage quota (%d MB > %d MB). Stopping.", dep_id, disk_usage_mb, storage_limit_mb)
-                                            try:
-                                                docker_runtime.stop_deployment(dep_id)
-                                            except Exception:
-                                                pass
-                                except Exception as e:
-                                    logger.debug("Failed to check storage quota for %s: %s", dep_id, e)
-                    else:
-                        health["status"] = "unhealthy"
-                        health["consecutive_failures"] += 1
-                except Exception as e:
-                    health["status"] = "unhealthy"
-                    health["consecutive_failures"] += 1
-                    
+            # Docker SDK calls and the du(1) subprocess block — keep them off
+            # the event loop so heartbeats and API requests stay responsive.
+            await asyncio.to_thread(_run_health_checks)
         except Exception as e:
             logger.debug("Health check loop error: %s", e)
 
@@ -179,10 +203,11 @@ async def _docker_prune_loop() -> None:
         try:
             logger.info("Running automatic Docker image prune...")
             import subprocess
-            result = subprocess.run(
+            result = await asyncio.to_thread(
+                subprocess.run,
                 ["docker", "image", "prune", "-a", "-f", "--filter", "until=24h"],
                 capture_output=True,
-                text=True
+                text=True,
             )
             if result.returncode == 0:
                 logger.info("Docker prune successful: %s", result.stdout.strip())
@@ -190,7 +215,7 @@ async def _docker_prune_loop() -> None:
                 logger.error("Docker prune failed: %s", result.stderr.strip())
         except Exception as e:
             logger.error("Error running docker prune loop: %s", e)
-        
+
         # Sleep for 24 hours
         await asyncio.sleep(24 * 60 * 60)
 
@@ -205,9 +230,10 @@ from datetime import timezone
 def verify_token(
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> str:
-    if credentials.credentials not in {AGENT_TOKEN, CONTROL_AGENT_TOKEN}:
-        raise HTTPException(status_code=401, detail="Invalid token")
-    return credentials.credentials
+    presented = credentials.credentials
+    if any(secrets.compare_digest(presented, t) for t in {AGENT_TOKEN, CONTROL_AGENT_TOKEN} if t):
+        return presented
+    raise HTTPException(status_code=401, detail="Invalid token")
 
 
 def _validate_server_id(server_id: str) -> str:
@@ -297,6 +323,22 @@ def health_check() -> Any:
     return {"status": "ok", "node_name": NODE_NAME}
 
 
+@app.get("/agent/metrics", include_in_schema=False)
+def agent_metrics() -> Response:
+    """Prometheus scrape target (node-local; scrape over the internal network)."""
+    try:
+        AGENT_MANAGED_CONTAINERS.set(len(docker_runtime.list_managed_containers()))
+    except Exception:
+        pass
+    try:
+        AGENT_MANAGED_SERVERS.set(
+            sum(1 for p in SERVERS_ROOT_DIR.iterdir() if p.is_dir())
+        )
+    except Exception:
+        pass
+    return metrics_response()
+
+
 # ---------------------------------------------------------------------------
 # Server Lifecycle
 # ---------------------------------------------------------------------------
@@ -311,7 +353,7 @@ async def ensure_jdk(java_version: int, _token: str = Depends(verify_token)) -> 
 
     import httpx
     download_url = f"https://api.adoptium.net/v3/binary/latest/{java_version}/ga/linux/x64/jdk/hotspot/normal/eclipse?project=jdk"
-    
+
     tar_path = JDK_CACHE_DIR / f"{java_version}.tar.gz"
     try:
         async with httpx.AsyncClient() as client:
@@ -321,24 +363,25 @@ async def ensure_jdk(java_version: int, _token: str = Depends(verify_token)) -> 
                 with open(tar_path, "wb") as f:
                     async for chunk in resp.aiter_bytes(1024 * 1024):
                         f.write(chunk)
-                        
-        shutil.unpack_archive(tar_path, JDK_CACHE_DIR)
-        
+
+        # Extracting a multi-hundred-MB JDK blocks — do it off the event loop.
+        await asyncio.to_thread(shutil.unpack_archive, tar_path, JDK_CACHE_DIR)
+
         # Adoptium extracts to a folder like `jdk-21.0.4+7`. Rename it to just the version.
         extracted = None
         for item in JDK_CACHE_DIR.iterdir():
             if item.is_dir() and item.name.startswith(f"jdk-{java_version}"):
                 extracted = item
                 break
-                
+
         if extracted and extracted != jdk_dir:
             if jdk_dir.exists():
-                shutil.rmtree(jdk_dir)
+                await asyncio.to_thread(shutil.rmtree, jdk_dir)
             extracted.rename(jdk_dir)
-            
+
         if not (jdk_dir / "bin" / "java").exists():
             raise HTTPException(status_code=500, detail="JDK extraction failed")
-            
+
         return {"status": "installed", "path": str(jdk_dir)}
     finally:
         if tar_path.exists():
@@ -978,6 +1021,20 @@ def get_version_status(
     return {"version": version, "hash": _read_version_hash(version), "provisioned": True}
 
 
+def _extract_tar_to_dir(content: bytes, dest_dir: Path, binary_names: tuple[str, ...] = ()) -> None:
+    """Extract an uploaded tar.gz and mark known binaries executable (sync; run via to_thread)."""
+    with tarfile.open(fileobj=BytesIO(content), mode="r:gz") as tar:
+        tar.extractall(dest_dir, filter=_tar_extract_filter)
+    for binary_name in binary_names:
+        bin_path = dest_dir / binary_name
+        if bin_path.exists() and bin_path.is_file():
+            try:
+                st = bin_path.stat()
+                bin_path.chmod(st.st_mode | 0o111)
+            except OSError as e:
+                logger.warning("Failed to chmod %s: %s", bin_path, e)
+
+
 @app.post("/agent/versions/{version}/provision")
 async def provision_version(
     version: str,
@@ -991,26 +1048,16 @@ async def provision_version(
 
     version_dir = VERSIONS_ROOT_DIR / version
     if version_dir.exists():
-        shutil.rmtree(version_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, version_dir, ignore_errors=True)
     version_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        with tarfile.open(fileobj=BytesIO(content), mode="r:gz") as tar:
-            tar.extractall(version_dir, filter=_tar_extract_filter)
-
-        for binary_name in _BINARY_NAMES:
-            bin_path = version_dir / binary_name
-            if bin_path.exists() and bin_path.is_file():
-                try:
-                    st = bin_path.stat()
-                    bin_path.chmod(st.st_mode | 0o111)
-                except OSError as e:
-                    logger.warning("Failed to chmod %s: %s", bin_path, e)
+        await asyncio.to_thread(_extract_tar_to_dir, content, version_dir, _BINARY_NAMES)
 
         if hash:
             _write_version_hash(version, hash)
         else:
-            computed = _compute_version_binary_hash(version_dir)
+            computed = await asyncio.to_thread(_compute_version_binary_hash, version_dir)
             if computed:
                 _write_version_hash(version, computed)
         return {"status": "ok", "version": version}
@@ -1071,22 +1118,13 @@ async def provision_server(
         raise HTTPException(status_code=400, detail="Empty file uploaded")
 
     if server_dir.exists():
-        shutil.rmtree(server_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, server_dir, ignore_errors=True)
     server_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        with tarfile.open(fileobj=BytesIO(content), mode="r:gz") as tar:
-            tar.extractall(server_dir, filter=_tar_extract_filter)
-
-        for binary_name in ("bedrock_server", "bedrock_server.exe"):
-            bin_path = server_dir / binary_name
-            if bin_path.exists() and bin_path.is_file():
-                try:
-                    st = bin_path.stat()
-                    bin_path.chmod(st.st_mode | 0o111)
-                except OSError as e:
-                    logger.warning("Failed to chmod %s: %s", bin_path, e)
-
+        await asyncio.to_thread(
+            _extract_tar_to_dir, content, server_dir, ("bedrock_server", "bedrock_server.exe")
+        )
         return {"status": "ok"}
 
     except tarfile.TarError as e:
@@ -2456,7 +2494,11 @@ async def heartbeat_task() -> None:
                 while True:
                     await asyncio.sleep(5)
                     ram = psutil.virtual_memory()
-                    cpu = psutil.cpu_percent(interval=1)
+                    # interval=None returns usage since the previous call
+                    # instead of blocking the loop for a full second.
+                    cpu = psutil.cpu_percent(interval=None)
+                    running_servers = await asyncio.to_thread(runtime.get_all_running_player_counts)
+                    running_deployments = await asyncio.to_thread(docker_runtime.list_managed_containers)
                     await ws.send(
                         json.dumps(
                             {
@@ -2466,8 +2508,8 @@ async def heartbeat_task() -> None:
                                     "used_ram_mb": ram.used // (1024 * 1024),
                                     "cpu_usage_percent": cpu,
                                     "cpu_cores": psutil.cpu_count(),
-                                    "running_servers": runtime.get_all_running_player_counts(),
-                                    "running_deployments": docker_runtime.list_managed_containers(),
+                                    "running_servers": running_servers,
+                                    "running_deployments": running_deployments,
                                     "deployment_health": dict(_deployment_health),
                                 },
                             }
@@ -2522,4 +2564,12 @@ app.router.lifespan_context = lifespan
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=AGENT_PORT)
+    tls_cert = os.environ.get("AGENT_TLS_CERT", "").strip()
+    tls_key = os.environ.get("AGENT_TLS_KEY", "").strip()
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=AGENT_PORT,
+        ssl_certfile=tls_cert or None,
+        ssl_keyfile=tls_key or None,
+    )

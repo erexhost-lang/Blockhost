@@ -1,0 +1,110 @@
+# HA overlay: self-hosted high-availability additions on top of docker-compose.prod.yml.
+#
+# Usage:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.ha.yml up -d
+#
+# What this adds:
+#   - pgbouncer (transaction pooling) in front of Postgres; api/worker connect
+#     through it so N replicas x pools never exhaust Postgres max_connections.
+#     `migrate` keeps the DIRECT postgres DSN: alembic + session-level advisory
+#     locks are incompatible with transaction pooling.
+#   - Redis durability (AOF everysec, noeviction): Redis is now also the Celery
+#     broker — evicting queue keys would lose jobs, so allkeys-lru is replaced.
+#   - `beat` service: the single Celery beat scheduler (never scale this one).
+#   - nightly pg_dump -> S3 sidecar.
+#
+# Still manual (see HA.md): Postgres streaming replica / patroni failover.
+
+services:
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    restart: unless-stopped
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: blockhost
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      MAX_CLIENT_CONN: "500"
+      DEFAULT_POOL_SIZE: "25"
+      RESERVE_POOL_SIZE: "5"
+      SERVER_RESET_QUERY: "DISCARD ALL"
+      LOG_CONNECTIONS: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U blockhost || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  # Redis with durability: broker keys must never be evicted.
+  redis:
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory 512mb --maxmemory-policy noeviction
+
+  # api/worker now pool through pgbouncer (overrides the direct DSN).
+  api:
+    environment:
+      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@pgbouncer:5432/blockhost
+
+  worker:
+    environment:
+      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@pgbouncer:5432/blockhost
+      CELERY_ROLE: worker
+
+  # Single-instance scheduler. NEVER `--scale beat` — beat owns the schedule.
+  beat:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    command: blockhost-worker
+    environment:
+      CELERY_ROLE: beat
+      DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@pgbouncer:5432/blockhost
+      REDIS_URL: redis://redis:6379/0
+      PRODUCTION_MODE: "true"
+      LOG_FORMAT: "json"
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - backend
+
+  # Nightly logical backup to S3 (restore drill: see HA.md).
+  pg-backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    entrypoint: >
+      sh -c 'apk add --no-cache aws-cli >/dev/null 2>&1 || pip install --break-system-packages awscli >/dev/null 2>&1 || true;
+      while true; do
+        sleep "$${BACKUP_INTERVAL_SECONDS:-86400}";
+        ts=$$(date -u +%Y%m%dT%H%M%SZ);
+        PGPASSWORD="$$POSTGRES_PASSWORD" pg_dump -h postgres -U blockhost -d blockhost -Fc \
+          -f /tmp/blockhost-$$ts.dump &&
+        aws s3 cp /tmp/blockhost-$$ts.dump "s3://$$S3_BACKUP_BUCKET_NAME/postgres/blockhost-$$ts.dump" &&
+        rm -f /tmp/blockhost-$$ts.dump &&
+        echo "backup $$ts uploaded";
+      done'
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      S3_BACKUP_BUCKET_NAME: ${S3_BACKUP_BUCKET_NAME:?set S3_BACKUP_BUCKET_NAME in deploy/.env}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID in deploy/.env}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY in deploy/.env}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend

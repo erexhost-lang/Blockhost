@@ -27,6 +27,7 @@ from blockhost_backend.runtime.interface import (
     RuntimeStatus,
 )
 from blockhost_backend.services.ban_service import ban_service
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -237,8 +238,8 @@ class ServerLifecycleOrchestrator:
         return None
 
     def _ensure_remote_jdk(self, *, node: Node, java_version: int, settings: Settings) -> Path:
-        base = f"http://{node.ip_address}:{node.agent_port}"
-        headers = {"Authorization": f"Bearer {settings.worker_agent_token}"}
+        base = agent_base_url(node)
+        headers = agent_headers(node)
         resp = httpx.post(
             f"{base}/agent/jdks/{java_version}/ensure",
             headers=headers,

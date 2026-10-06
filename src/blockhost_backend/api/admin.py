@@ -6,21 +6,25 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, func, desc, and_, or_
 from sqlalchemy.orm import Session, joinedload
 
-from blockhost_backend.api.deps import get_admin_user
+from blockhost_backend.api.deps import get_admin_user, admin_rate_limit
 from blockhost_backend.core.security import create_access_token
 from blockhost_backend.database.db import get_db
+from blockhost_backend.services.audit import record_audit
 from blockhost_backend.database.schema import (
     User, Server, BillingTransaction, BillingSubscription,
     ServerState, BlockcoinTransaction, BlockcoinReason, Node, NodeState,
     BillingTransactionStatus, BillingAuditLog, AppDeployment, DeploymentState,
-    ProviderNodePool
+    ProviderNodePool,
+    FailedJob,
+    AuditLog,
 )
 from pydantic import BaseModel
 from blockhost_backend.database.schema import utcnow
 from blockhost_backend.services.cloud.cloud_provider import get_cloud_provider
 from blockhost_backend.services.node_auth import generate_agent_token, hash_agent_token
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
-router = APIRouter(prefix="/api/admin", tags=["admin"])
+router = APIRouter(dependencies=[Depends(admin_rate_limit)], prefix="/api/admin", tags=["admin"])
 
 
 @router.get("/stats")
@@ -442,7 +446,7 @@ def admin_force_stop_deployment(
         with httpx.Client(timeout=10.0) as client:
             resp = client.post(
                 agent_url,
-                headers={"Authorization": f"Bearer {settings.worker_agent_token}"}
+                headers=agent_headers(node)
             )
             resp.raise_for_status()
             
@@ -619,6 +623,9 @@ def create_provider_node_pool(
     db.add(pool)
     db.commit()
     db.refresh(pool)
+    record_audit(db, actor=admin, action="node_pool.create", resource_type="node_pool",
+                 resource_id=str(pool.id), meta={"provider": pool.provider_name}, request=None)
+    db.commit()
     return pool
 
 
@@ -668,10 +675,14 @@ def provision_node_from_pool(
         status=NodeState.starting,
         approved=True,
         agent_token_hash=hash_agent_token(plain_token),
+        agent_token_encrypted=plain_token,
         provider=pool.provider_name,
         provider_instance_id=instance_id,
     )
     db.add(node)
+    db.commit()
+    record_audit(db, actor=admin, action="node.create", resource_type="node",
+                 resource_id=str(node.id), meta={"provider": pool.provider_name}, request=None)
     db.commit()
     db.refresh(node)
 
@@ -702,3 +713,63 @@ def admin_migrate_resource(
     """Migrate a resource to a new node."""
     # Placeholder for the actual migration logic which should trigger worker task
     return {"status": "queued", "message": f"Migration of {resource_type} {resource_id} has been queued"}
+
+
+# --- Dead-letter queue management --------------------------------------------
+
+
+@router.get("/failed-jobs")
+def list_failed_jobs(
+    limit: int = 50,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    rows = db.execute(
+        select(FailedJob).order_by(FailedJob.failed_at.desc()).limit(min(limit, 500))
+    ).scalars().all()
+    return [
+        {
+            "id": str(r.id),
+            "task": r.task,
+            "task_id": r.task_id,
+            "args": r.args_json,
+            "error": r.error[:500],
+            "failed_at": r.failed_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/failed-jobs/{job_id}/requeue")
+def requeue_failed_job(
+    job_id: str,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    row = db.get(FailedJob, uuid.UUID(job_id))
+    if not row:
+        raise HTTPException(status_code=404, detail="Dead-lettered job not found")
+    from blockhost_backend.services.agent_client import dispatch_task
+
+    dispatch_task(row.task, *(row.args_json.get("args") or []), **(row.args_json.get("kwargs") or {}))
+    record_audit(db, actor=admin, action="job.requeue", resource_type="failed_job",
+                 resource_id=str(row.id), meta={"task": row.task}, request=None)
+    db.delete(row)
+    db.commit()
+    return {"status": "requeued", "task": row.task}
+
+
+@router.delete("/failed-jobs/{job_id}")
+def discard_failed_job(
+    job_id: str,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    row = db.get(FailedJob, uuid.UUID(job_id))
+    if not row:
+        raise HTTPException(status_code=404, detail="Dead-lettered job not found")
+    record_audit(db, actor=admin, action="job.discard", resource_type="failed_job",
+                 resource_id=str(row.id), meta={"task": row.task}, request=None)
+    db.delete(row)
+    db.commit()
+    return {"status": "discarded"}

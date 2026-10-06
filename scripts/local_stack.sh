@@ -7,6 +7,7 @@ set -u
 
 BLOCKHOST_DIR="/home/seems/blockhost"
 STUDIO_DIR="/home/seems/trivia/pylovable"
+VPS_DIR="/home/seems/blockhost-vps"
 LOGDIR="/tmp"
 
 bh_port_up() { curl -s -m 2 -o /dev/null "http://127.0.0.1:$1" ; }
@@ -18,7 +19,8 @@ start_service() {
         echo "  ✓ $name already running on :$port"
         return 0
     fi
-    ( nohup "$@" > "$log" 2>&1 & )
+    nohup setsid "$@" > "$log" 2>&1 </dev/null &
+    disown
     echo "  ▶ started $name on :$port (log: $log)"
 }
 
@@ -37,16 +39,18 @@ do_stop() {
     pkill -f "[u]vicorn blockhost_backend.main:app" 2>/dev/null && echo "  ■ Blockhost API"
     pkill -f "[u]vicorn blockhost_agent"          2>/dev/null && echo "  ■ Blockhost agent"
     pkill -f "[u]vicorn backend.trivia.main:app"  2>/dev/null && echo "  ■ Studio backend"
-    pkill -f "[n]ext dev"                          2>/dev/null && echo "  ■ Studio frontend"
+    pkill -f "[u]vicorn vps_control.main:app"      2>/dev/null && echo "  ■ VPS control"
+    pkill -f "[n]ext dev"                          2>/dev/null && echo "  ■ Studio frontend / Website"
     docker stop blockhost-local-postgres blockhost-local-redis 2>/dev/null >/dev/null && echo "  ■ postgres/redis"
 }
 
 do_status() {
-    for svc in "Blockhost API:8080" "Blockhost agent:9000" "Studio backend:8000"; do
+    for svc in "Blockhost API:8080" "Blockhost agent:9000" "Studio backend:8000" "VPS control:8200"; do
         name="${svc%%:*}"; port="${svc##*:}"
         bh_port_up "$port" && echo "  ✓ $name :$port" || echo "  ✗ $name :$port"
     done
     bh_port_up 3000 && echo "  ✓ Studio frontend :3000" || echo "  ✗ Studio frontend :3000"
+    bh_port_up 3001 && echo "  ✓ Blockhost Website :3001" || echo "  ✗ Blockhost Website :3001"
     docker ps --format '{{.Names}}' 2>/dev/null | grep -q blockhost-local-postgres \
         && echo "  ✓ postgres/redis containers" || echo "  ✗ postgres/redis containers"
 }
@@ -71,22 +75,38 @@ case "${1:-start}" in
         blockhost_backend.main:app --host 127.0.0.1 --port 8080
 
     start_service "Blockhost agent" 9000 "$LOGDIR/bh_agent.log" \
-        env -C "$BLOCKHOST_DIR" PYTHONPATH="$BLOCKHOST_DIR/src" "$BLOCKHOST_DIR/.venv/bin/uvicorn" \
+        env -C "$BLOCKHOST_DIR" PYTHONPATH="$BLOCKHOST_DIR/src" \
+        AGENT_TOKEN="8c2f634c0376a44b487ef856e47e3f42" \
+        CONTROL_AGENT_TOKEN="8c2f634c0376a44b487ef856e47e3f42" \
+        NODE_NAME="local-node-1" \
+        NODE_PUBLIC_IP="127.0.0.1" \
+        CONTROLLER_WS_URL="ws://127.0.0.1:8080/api/nodes/ws" \
+        SERVERS_ROOT_DIR="$BLOCKHOST_DIR/agent_storage/local-node-1" \
+        "$BLOCKHOST_DIR/.venv/bin/uvicorn" \
         blockhost_agent.agent:app --host 127.0.0.1 --port 9000
 
     start_service "Studio backend" 8000 "$LOGDIR/studio_api.log" \
         env -C "$STUDIO_DIR" "$STUDIO_DIR/venv/bin/uvicorn" backend.trivia.main:app \
         --host 127.0.0.1 --port 8000
 
-    if ! bh_port_up 8000; then wait_port 8000 "Studio backend"; fi
-    if ! bh_port_up 8080; then wait_port 8080 "Blockhost API"; fi
-    if ! bh_port_up 9000; then wait_port 9000 "Blockhost agent"; fi
-    if ! bh_port_up 3000; then wait_port 3000 "Studio frontend" 45; fi
-
-    if ! bh_port_up 3000; then
-        start_service "Studio frontend" 3000 "$LOGDIR/studio_frontend.log" \
-            env -C "$STUDIO_DIR/frontend" npm run dev
+    if [ -d "$VPS_DIR" ]; then
+        start_service "VPS control" 8200 "$LOGDIR/vps_api.log" \
+            env -C "$VPS_DIR" "$VPS_DIR/.venv/bin/uvicorn" \
+            vps_control.main:app --host 127.0.0.1 --port 8200
     fi
+
+    start_service "Studio frontend" 3000 "$LOGDIR/studio_frontend.log" \
+        env -C "$STUDIO_DIR/frontend" npm run dev
+
+    start_service "Blockhost Website" 3001 "$LOGDIR/bh_website.log" \
+        env -C "$BLOCKHOST_DIR/website" npm run dev
+
+    if ! bh_port_up 8080; then wait_port 8080 "Blockhost API" 10; fi
+    if ! bh_port_up 9000; then wait_port 9000 "Blockhost agent" 10; fi
+    if ! bh_port_up 8000; then wait_port 8000 "Studio backend" 10; fi
+    if [ -d "$VPS_DIR" ] && ! bh_port_up 8200; then wait_port 8200 "VPS control" 10; fi
+    if ! bh_port_up 3001; then wait_port 3001 "Blockhost Website" 15; fi
+    if ! bh_port_up 3000; then wait_port 3000 "Studio frontend" 15; fi
 
     echo
     do_status

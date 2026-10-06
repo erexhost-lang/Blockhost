@@ -3,10 +3,11 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
+from blockhost_backend.api import jwks as jwks_routes
 from blockhost_backend.api import admin as admin_routes
 from blockhost_backend.api import auth as auth_routes
 from blockhost_backend.api import backups as backup_routes
@@ -63,13 +64,19 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
     settings = get_settings()
+    from blockhost_backend.observability import (
+        MetricsMiddleware,
+        RequestIDMiddleware,
+        configure_logging,
+        metrics_response,
+    )
+
+    configure_logging(settings.log_format)
     app = FastAPI(title="BlockHost Backend", version="0.1.0", lifespan=lifespan)
 
+    app.add_middleware(RequestIDMiddleware)
+    app.add_middleware(MetricsMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=get_cors_origins(settings),
@@ -87,6 +94,12 @@ def create_app() -> FastAPI:
     @app.get("/health")
     def health(db: Session = Depends(get_db)) -> dict:
         return check_system_health(db)
+
+    @app.get("/metrics", include_in_schema=False)
+    def metrics() -> Response:
+        # Prometheus scrape target. Intended to be reached over the internal
+        # docker network only — the Caddyfile blocks /metrics from the edge.
+        return metrics_response()
 
     app.include_router(auth_routes.router)
     app.include_router(admin_routes.router)
@@ -130,6 +143,7 @@ def create_app() -> FastAPI:
     app.include_router(credits_internal_routes.router, prefix="/api")
     app.include_router(internal_routes.router, prefix="/api")
     app.include_router(wake_proxy_routes.router, prefix="/api")
+    app.include_router(jwks_routes.router, prefix="/api")
 
     return app
 

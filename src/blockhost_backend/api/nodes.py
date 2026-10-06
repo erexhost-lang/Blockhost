@@ -9,8 +9,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from blockhost_backend.api.deps import get_admin_user
+from blockhost_backend.api.deps import get_admin_user, api_rate_limit
 from blockhost_backend.config.config_manager import get_settings
+from blockhost_backend.services.audit import record_audit
 from blockhost_backend.database.db import SessionLocal, get_db
 from blockhost_backend.database.schema import Node, NodeState, Server, ServerState, User, utcnow, AppDeployment, DeploymentState, HealthStatus
 import httpx
@@ -19,6 +20,7 @@ from blockhost_backend.services.node_auth import (
     hash_agent_token,
     verify_node_agent_token,
 )
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 from blockhost_backend.services.node_capacity import (
     HEARTBEAT_STALE_SECONDS,
     is_node_heartbeat_fresh,
@@ -28,7 +30,7 @@ from blockhost_backend.services.node_capacity import (
 )
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/nodes", tags=["nodes"])
+router = APIRouter(dependencies=[Depends(api_rate_limit)], prefix="/api/nodes", tags=["nodes"])
 
 _watchdog_started = False
 
@@ -149,8 +151,8 @@ async def node_agent_websocket(
                 try:
                     async with httpx.AsyncClient(timeout=10.0) as client:
                         resp = await client.post(
-                            f"http://{node_ip}:{agent_port}/agent/halt-all",
-                            headers={"Authorization": f"Bearer {get_settings().worker_agent_token}"}
+                            f"{agent_base_url(ip=node_ip, port=agent_port)}/agent/halt-all",
+                            headers=agent_headers(ip=node_ip, port=agent_port)
                         )
                         resp.raise_for_status()
                         logger.info("Split-brain recovery successful for node '%s'. Orphaned processes halted.", node_name)
@@ -317,6 +319,7 @@ def register_node(
         agent_port=payload.agent_port,
         approved=True,
         agent_token_hash=hash_agent_token(plain_token),
+        agent_token_encrypted=plain_token,
     )
     db.add(node)
     db.commit()
@@ -342,6 +345,8 @@ def approve_node(
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
     node.approved = True
+    record_audit(db, actor=admin, action="node.approve", resource_type="node",
+                 resource_id=str(node.id), request=None)
     db.commit()
     return {"status": "approved", "id": node.id}
 
@@ -357,7 +362,10 @@ def rotate_node_token(
         raise HTTPException(status_code=404, detail="Node not found")
     plain_token = generate_agent_token()
     node.agent_token_hash = hash_agent_token(plain_token)
+    node.agent_token_encrypted = plain_token
     node.approved = True
+    record_audit(db, actor=admin, action="node.rotate_token", resource_type="node",
+                 resource_id=str(node.id), request=None)
     db.commit()
     return {
         "id": node.id,
@@ -432,6 +440,8 @@ def drain_node(
     if node.status == NodeState.offline:
         raise HTTPException(status_code=400, detail="Cannot drain an offline node")
     node.status = NodeState.draining
+    record_audit(db, actor=admin, action="node.drain", resource_type="node",
+                 resource_id=str(node.id), request=None)
     db.commit()
     return {"status": "draining", "id": node.id, "server_count": len(node.servers)}
 
@@ -451,6 +461,8 @@ def undrain_node(
     if not is_node_heartbeat_fresh(node):
         raise HTTPException(status_code=400, detail="Node heartbeat is stale; agent must reconnect first")
     node.status = NodeState.online
+    record_audit(db, actor=admin, action="node.undrain", resource_type="node",
+                 resource_id=str(node.id), request=None)
     db.commit()
     return {"status": "online", "id": node.id}
 
@@ -466,6 +478,8 @@ def delete_node(
         raise HTTPException(status_code=404, detail="Node not found")
     if node.servers:
         raise HTTPException(status_code=400, detail="Cannot delete node with assigned servers. Drain it first.")
+    record_audit(db, actor=admin, action="node.delete", resource_type="node",
+                 resource_id=str(node.id), meta={"name": node.name}, request=None)
     db.delete(node)
     db.commit()
     return {"status": "deleted"}

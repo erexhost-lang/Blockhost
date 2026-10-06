@@ -8,14 +8,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from blockhost_backend.api.deps import get_current_user
+from blockhost_backend.api.deps import get_current_user, api_rate_limit
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import Project, DatabaseInstance, AppDeployment, User
 from blockhost_backend.services.provisioning import provision_resource
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/projects", tags=["projects"])
+router = APIRouter(dependencies=[Depends(api_rate_limit)], prefix="/api/projects", tags=["projects"])
 
 class ConnectDatabaseRequest(BaseModel):
     database_id: uuid.UUID

@@ -11,6 +11,7 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import SessionLocal
 from blockhost_backend.database.schema import Server, ServerState, utcnow
 from blockhost_backend.orchestrator.lifecycle_manager import get_server_lifecycle_orchestrator
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,7 @@ def _suspend_owner_deployments_for_cap(db, owner_id, reason: str | None, setting
                     stop_url = f"http://{dep.node.ip_address}:{dep.node.agent_port}/agent/deployments/{dep.id}/stop"
                     try:
                         with httpx.Client(timeout=10.0) as client:
-                            client.post(stop_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"})
+                            client.post(stop_url, headers=agent_headers(dep.node))
                     except Exception as stop_err:
                         logger.warning(
                             "[auto-sleeper] Agent stop failed for capped deployment %s: %s", dep.id, stop_err
@@ -164,7 +165,7 @@ def _auto_sleeper_cycle() -> None:
                 with httpx.Client(timeout=5.0) as client:
                     resp = client.get(
                         agent_url,
-                        headers={"Authorization": f"Bearer {settings.worker_agent_token}"}
+                        headers=agent_headers(dep.node)
                     )
                     if resp.status_code != 200:
                         continue
@@ -199,7 +200,7 @@ def _auto_sleeper_cycle() -> None:
 
                         # 1. Stop it on agent
                         stop_url = f"http://{dep.node.ip_address}:{dep.node.agent_port}/agent/deployments/{did}/stop"
-                        client.post(stop_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"})
+                        client.post(stop_url, headers=agent_headers(dep.node))
 
                         # 2. Update DB
                         dep.state = DeploymentState.suspended

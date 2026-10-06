@@ -27,8 +27,17 @@ class Settings(BaseSettings):
 
     jwt_secret_key: str = "change-me"
     jwt_algorithm: str = "HS256"
+    # RS256 ecosystem signing: when jwt_private_key is set, Blockhost signs with
+    # RS256 and publishes the public half at /api/.well-known/jwks.json; Studio
+    # and the CLI verify via JWKS instead of sharing the HS256 secret.
+    jwt_private_key: str = ""  # PEM RSA private key
+    jwt_public_key: str = ""   # PEM RSA public key (derived from private when empty)
+    jwt_key_id: str = "blockhost-1"
     jwt_access_token_expire_seconds: int = 60 * 60 * 24
     jwt_refresh_token_expire_seconds: int = 60 * 60 * 24 * 30
+
+    # "text" (human, default) or "json" (production log shipping)
+    log_format: str = "text"
 
     minecraft_public_host: str = ""
     minecraft_port: int = 19132
@@ -60,7 +69,8 @@ class Settings(BaseSettings):
     subscription_expiration_poll_seconds: int = 60
     subscription_grace_period_days: int = 3
     billing_provider: str = "test"
-    billing_signature_secret: str = "change-me-billing-secret"
+    # (billing_signature_secret removed — Paddle webhooks use
+    # paddle_webhook_secret; this field was never referenced.)
     disk_warning_threshold_percent: float = 80.0
     disk_critical_threshold_percent: float = 90.0
     disk_health_monitor_enabled: bool = True
@@ -72,8 +82,23 @@ class Settings(BaseSettings):
     bedrock_executable_name: str = ""
     bedrock_runtime_driver: str = "systemd"
 
+    # Postgres connection pool (per process; use pgbouncer in front at scale).
+    db_pool_size: int = 10
+    db_max_overflow: int = 5
+    db_pool_recycle_seconds: int = 1800
+
     worker_agent_url: str = "http://localhost:9000"
     worker_agent_token: str = "change-me-in-dev"
+    # Transport for control -> agent calls. Set agent_scheme=https once agents
+    # run with AGENT_TLS_CERT/AGENT_TLS_KEY; agent_tls_ca is the private CA
+    # bundle used to verify agent certificates ("" = system trust store).
+    agent_scheme: str = "http"
+    agent_tls_ca: str = ""
+    # Dedicated credential for the /api/internal/* ecosystem APIs (credits spend,
+    # server wake). Separate from worker_agent_token so a compromised node or a
+    # product service cannot impersonate the other. When empty, the legacy
+    # worker_agent_token is accepted (transitional).
+    internal_api_token: str = ""
     # Billing gates (Paddle). Keep true in production; set false only for local
     # development without seeded subscriptions (a MAX_APPS/DATABASES_PER_USER cap
     # still applies). Deployments additionally allow 1 free-tier app per user.
@@ -153,6 +178,17 @@ class Settings(BaseSettings):
     # Relaxed for local development so repeated auth/sign-up attempts do not fail with 429s.
     rate_limit_auth_per_minute: int = 120
     rate_limit_upload_per_minute: int = 120
+    # General API throttle for expensive authenticated endpoints (per user/IP).
+    rate_limit_api_per_minute: int = 600
+    # Admin routes: tighter ceiling.
+    rate_limit_admin_per_minute: int = 120
+    # Unauthenticated wake-proxy endpoint: strict per-IP ceiling so a bored
+    # visitor (or bot) cannot keep suspended deployments churning on nodes.
+    rate_limit_wake_per_minute: int = 10
+
+    # Peers allowed to set X-Forwarded-For (the Caddy edge). XFF from any
+    # other peer is ignored for rate-limit keying.
+    trusted_proxy_ips: str = "127.0.0.1,::1"
 
     # When false, nodes must be pre-registered by an admin before agents can connect.
     allow_auto_node_registration: bool = True

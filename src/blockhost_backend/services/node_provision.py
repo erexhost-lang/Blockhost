@@ -13,6 +13,7 @@ import httpx
 
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.schema import Node, Server
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers
 
 # Per-server files synced on every start (small).
 _CONFIG_FILES = ("server.properties", "allowlist.json", "permissions.json")
@@ -41,19 +42,19 @@ def _tar_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return tarinfo
 
 
-def _agent_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {get_settings().worker_agent_token}"}
+def _agent_headers(node: Node) -> dict[str, str]:
+    return agent_headers(node)
 
 
 def _agent_base(node: Node) -> str:
-    return f"http://{node.ip_address}:{node.agent_port}"
+    return agent_base_url(node)
 
 
 
 def sync_server_config(*, node: Node, server: Server, server_dir: Path) -> None:
     """Upload config files as multipart form fields (no tar, no dereference)."""
     base = _agent_base(node)
-    headers = _agent_headers()
+    headers = _agent_headers(node)
     files: list[tuple[str, tuple[str, object, str]]] = []
 
     for filename in _CONFIG_FILES:
@@ -97,7 +98,7 @@ def provision_remote_server(
 def provision_remote_java_server(*, server: Server, server_dir: Path, node: Node) -> None:
     """Upload a Java server directory (jar + config) to the agent."""
     base = _agent_base(node)
-    headers = _agent_headers()
+    headers = _agent_headers(node)
     fd, path = tempfile.mkstemp(suffix=".tar.gz")
     os.close(fd)
     try:
@@ -142,7 +143,7 @@ def download_mods_on_agent(
     The agent streams each file to disk; the backend never touches the bytes.
     """
     base = _agent_base(node)
-    headers = _agent_headers()
+    headers = _agent_headers(node)
 
     # Inject subdir into each file entry (agent validates it server-side too)
     enriched = [dict(f, subdir=subdir) for f in files]
@@ -171,7 +172,7 @@ def list_mods_on_agent(
     base = _agent_base(node)
     resp = httpx.get(
         f"{base}/agent/servers/{server_id}/mods",
-        headers=_agent_headers(),
+        headers=_agent_headers(node),
         params={"subdir": subdir},
         timeout=30.0,
     )
@@ -190,7 +191,7 @@ def delete_mod_on_agent(
     base = _agent_base(node)
     resp = httpx.delete(
         f"{base}/agent/servers/{server_id}/mods/{filename}",
-        headers=_agent_headers(),
+        headers=_agent_headers(node),
         params={"subdir": subdir},
         timeout=30.0,
     )

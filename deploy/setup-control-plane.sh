@@ -30,6 +30,24 @@ sudo usermod -aG docker ubuntu
 
 echo "[2/6] Docker installed: $(docker --version)"
 
+# --- Optional: gVisor runsc (hardened sandbox kernel isolation) ---
+# Studio/agent sandboxes auto-detect runsc and use it when present, giving
+# untrusted user code a userspace kernel instead of the host's. Opt in with:
+#   INSTALL_RUNSC=1 bash setup-control-plane.sh
+if [ "${INSTALL_RUNSC:-0}" = "1" ]; then
+    echo "[opt] Installing gVisor runsc..."
+    RUNSC_ARCH="$(uname -m)"
+    curl -fsSL -o /tmp/runsc \
+        "https://storage.googleapis.com/gvisor/releases/release/latest/${RUNSC_ARCH}/runsc"
+    curl -fsSL -o /tmp/containerd-shim-runsc-v1 \
+        "https://storage.googleapis.com/gvisor/releases/release/latest/${RUNSC_ARCH}/containerd-shim-runsc-v1"
+    sudo install -o root -g root -m 0755 /tmp/runsc /usr/local/bin/runsc
+    sudo install -o root -g root -m 0755 /tmp/containerd-shim-runsc-v1 /usr/local/bin/containerd-shim-runsc-v1
+    sudo /usr/local/bin/runsc install
+    sudo systemctl restart docker
+    echo "[opt] gVisor installed: $(sudo /usr/local/bin/runsc --version 2>/dev/null | head -1 || echo unknown)"
+fi
+
 # --- 2. Clone the repository ---
 echo "[2/6] Cloning blockhost repository..."
 sudo mkdir -p /opt/blockhost

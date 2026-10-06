@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from blockhost_backend.api.deps import get_current_user
+from blockhost_backend.api.deps import get_current_user, api_rate_limit
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import (
     BillingSubscription,
@@ -26,10 +26,11 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.provisioning import provision_resource
+from blockhost_backend.services.agent_client import dispatch_task
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/databases", tags=["databases"])
+router = APIRouter(dependencies=[Depends(api_rate_limit)], prefix="/api/databases", tags=["databases"])
 
 class CreateDatabaseRequest(BaseModel):
     name: str = Field(..., max_length=100)
@@ -176,7 +177,7 @@ def create_database(
     db.commit()
     db.refresh(db_instance)
 
-    background_tasks.add_task(provision_resource, "database_instance", str(db_instance.id))
+    dispatch_task("blockhost_backend.worker.tasks.provision_resource", "database_instance", str(db_instance.id))
 
     connection_url = f"{_connection_scheme(payload.engine)}://{db_username}:{password}@{internal_hostname}:{internal_port}/{db_name}"
     
@@ -220,8 +221,8 @@ def stop_database(
     if db_instance.node and db_instance.node.ip_address:
         try:
             settings = get_settings()
-            agent_url = f"http://{db_instance.node.ip_address}:{db_instance.node.agent_port}/agent/databases/{db_instance.id}/stop"
-            httpx.post(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+            agent_url = f"{agent_base_url(db_instance.node)}/agent/databases/{db_instance.id}/stop"
+            httpx.post(agent_url, headers=agent_headers(db_instance.node), timeout=10.0)
         except Exception as e:
             logger.error("Failed to stop DB on agent: %s", e)
     db_instance.state = DeploymentState.suspended
@@ -255,15 +256,15 @@ def delete_database(
     if node and node.ip_address:
         # 1. Stop the database container
         try:
-            stop_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_instance.id}/stop"
-            httpx.post(stop_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+            stop_url = f"{agent_base_url(node)}/agent/databases/{db_instance.id}/stop"
+            httpx.post(stop_url, headers=agent_headers(node), timeout=10.0)
         except Exception as e:
             logger.warning("Failed to stop DB container during delete: %s", e)
         
         # 2. Delete the database container and volume
         try:
-            delete_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_instance.id}/delete"
-            httpx.delete(delete_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+            delete_url = f"{agent_base_url(node)}/agent/databases/{db_instance.id}/delete"
+            httpx.delete(delete_url, headers=agent_headers(node), timeout=10.0)
         except Exception as e:
             logger.warning("Failed to delete DB on agent: %s", e)
     

@@ -1,5 +1,6 @@
 import uuid
 import logging
+from collections.abc import Callable
 from fastapi import APIRouter, Depends, Request, BackgroundTasks, HTTPException
 from fastapi.responses import HTMLResponse
 from sqlalchemy import select
@@ -8,10 +9,26 @@ from sqlalchemy.orm import Session
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import AppDeployment, CustomDomain, DeploymentState
 from blockhost_backend.services.provisioning import provision_resource
+from blockhost_backend.services.agent_client import dispatch_task
+from blockhost_backend.services.rate_limit import check_rate_limit, get_client_ip
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/public/wake-proxy", tags=["WakeProxy"])
+
+def wake_rate_limit() -> Callable:
+    """Public unauthenticated endpoint: strict per-IP ceiling (its own budget,
+    independent of the admin limit) so nobody can keep suspended deployments
+    waking and burning node compute."""
+    def _dep(request: Request) -> None:
+        check_rate_limit(
+            f"rl:wake:{get_client_ip(request)}",
+            limit=get_settings().rate_limit_wake_per_minute,
+            window_seconds=60,
+        )
+    return _dep
+
+
+router = APIRouter(dependencies=[Depends(wake_rate_limit)], prefix="/public/wake-proxy", tags=["WakeProxy"])
 
 WAKE_HTML = """
 <!DOCTYPE html>
@@ -89,7 +106,7 @@ async def wake_proxy_handler(
     if deployment.state == DeploymentState.suspended:
         logger.info("Triggering wake for suspended deployment %s", deployment.id)
         # 2. Trigger provision_resource in background
-        background_tasks.add_task(provision_resource, "app_deployment", deployment.id)
+        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", deployment.id)
         
     # If it's already building or running, we still return the waiting page
     # until Caddy updates the route.

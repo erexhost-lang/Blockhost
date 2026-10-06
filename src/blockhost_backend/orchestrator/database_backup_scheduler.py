@@ -9,6 +9,7 @@ from blockhost_backend.database.db import SessionLocal
 from blockhost_backend.database.schema import DatabaseInstance, Node, utcnow
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.services.s3_storage import list_s3_objects
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ def dispatch_daily_database_backups() -> None:
                     with httpx.Client(timeout=300.0) as client:
                         resp = client.post(
                             agent_url,
-                            headers={"Authorization": f"Bearer {settings.worker_agent_token}"},
+                            headers=agent_headers(node),
                             json=payload
                         )
                         resp.raise_for_status()

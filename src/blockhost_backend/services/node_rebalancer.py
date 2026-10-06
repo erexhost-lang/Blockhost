@@ -33,6 +33,8 @@ from blockhost_backend.services.migration_guards import (
 )
 from blockhost_backend.services.node_capacity import is_node_heartbeat_fresh
 from blockhost_backend.services.s3_storage import delete_migration_snapshot, require_s3_configured
+from blockhost_backend.services.agent_client import agent_base_url
+from blockhost_backend.services.node_auth import agent_bearer
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +65,9 @@ def _node_active_ram_ratio(node: Node, db: Session) -> float:
 
 
 def _agent_for_node(node: Node) -> AgentRuntime:
-    token = get_settings().worker_agent_token
     return AgentRuntime(
-        agent_base_url=f"http://{node.ip_address}:{node.agent_port}",
-        agent_token=token,
+        agent_base_url=agent_base_url(node),
+        agent_token=agent_bearer(node),
     )
 
 

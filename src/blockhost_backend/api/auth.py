@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -7,11 +8,12 @@ import hashlib
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
 from blockhost_backend.api.deps import auth_rate_limit, get_current_user
+from blockhost_backend.services.rate_limit import check_rate_limit
 from blockhost_backend.api.schemas import (
     AuthResponse,
     EmailVerificationRequiredResponse,
@@ -42,9 +44,72 @@ from blockhost_backend.services.auth_tokens import (
     validate_refresh_token,
 )
 from blockhost_backend.utils import generate_referrer_code
+from blockhost_backend.services.agent_client import dispatch_task
 
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+logger = logging.getLogger(__name__)
+
+# Referral economics: the bonus is worth $1 of credits, so an uncapped,
+# unverified grant is direct farmland for disposable emails. Verify first,
+# credit once per user, and cap the total per referrer.
+_MAX_CREDITED_REFERRALS_PER_REFERRER = 25
+
+
+def _grant_referral_bonus(db: Session, user: User) -> None:
+    """+100 credits for completing signup via a referral code.
+
+    Called only once the account's email is verified (OTP or Google). Idempotent
+    per user and capped per referrer so verification farms stop paying.
+    """
+    if user.referred_by_id is None:
+        return
+    already = db.execute(
+        select(BlockcoinTransaction.id).where(
+            BlockcoinTransaction.user_id == user.id,
+            BlockcoinTransaction.reason == BlockcoinReason.referral,
+        )
+    ).first()
+    if already:
+        return
+    credited = db.execute(
+        select(func.count()).select_from(User).where(
+            User.referred_by_id == user.referred_by_id,
+            User.email_verified_at.is_not(None),
+        )
+    ).scalar() or 0
+    if credited > _MAX_CREDITED_REFERRALS_PER_REFERRER:
+        logger.warning(
+            "Referral cap reached for referrer %s; skipping bonus for user %s",
+            user.referred_by_id,
+            user.id,
+        )
+        return
+    user.blockcoin_balance += 100
+    db.add(
+        BlockcoinTransaction(
+            user_id=user.id,
+            amount=100,
+            reason=BlockcoinReason.referral,
+            meta={"referred_by": str(user.referred_by_id)},
+        )
+    )
+
+
+def _count_failed_otp_attempt(email: str) -> None:
+    """Per-ACCOUNT cap on failed verification-code guesses.
+
+    Unlike per-IP throttling this cannot be rotated by spoofing client IPs,
+    and because it only counts failures it never locks a legitimate user out.
+    10 wrong codes per day makes brute-forcing the 6-digit OTP space
+    infeasible even in a distributed attack.
+    """
+    check_rate_limit(
+        f"rl:verify-fail:{email.lower().strip()}",
+        limit=10,
+        window_seconds=86400,
+    )
 
 
 def _unique_referrer_code(db: Session) -> str:
@@ -88,8 +153,8 @@ def _issue_email_verification(user: User, background_tasks: BackgroundTasks) -> 
     user.email_verification_expires_at = utcnow() + timedelta(
         seconds=settings.email_verification_otp_expire_seconds
     )
-    background_tasks.add_task(
-        send_verification_email,
+    dispatch_task(
+        "blockhost_backend.worker.tasks.send_verification_email",
         to_email=user.email,
         nickname=user.nickname,
         otp=otp,
@@ -146,16 +211,9 @@ def signup(
     db.flush()
     _issue_email_verification(user, background_tasks)
 
-    if referred_by_id is not None:
-        db.add(
-            BlockcoinTransaction(
-                user_id=user.id,
-                amount=100,
-                reason=BlockcoinReason.referral,
-                meta={"referred_by": str(referred_by_id)},
-            )
-        )
-        user.blockcoin_balance += 100
+    # Referral bonus is granted on email verification (_grant_referral_bonus),
+    # not here: an account that can never verify must not be worth $1 of
+    # credits to a farmer.
 
     db.commit()
 
@@ -212,13 +270,16 @@ def verify_email(
         raise HTTPException(status_code=400, detail="Invalid or expired verification code")
     otp_hash = _verification_otp_hash(email=email, otp=payload.otp)
     if user.email_verification_otp_hash != otp_hash:
+        _count_failed_otp_attempt(email)
         raise HTTPException(status_code=400, detail="Invalid or expired verification code")
     if _is_expired(user.email_verification_expires_at):
+        _count_failed_otp_attempt(email)
         raise HTTPException(status_code=400, detail="Invalid or expired verification code")
 
     user.email_verified_at = utcnow()
     user.email_verification_otp_hash = None
     user.email_verification_expires_at = None
+    _grant_referral_bonus(db, user)
     response = _issue_auth_response(db=db, user=user)
     db.commit()
     db.refresh(user)
@@ -347,17 +408,7 @@ def google_login(
             )
             db.add(user)
             db.flush()
-
-            if referred_by_id is not None:
-                db.add(
-                    BlockcoinTransaction(
-                        user_id=user.id,
-                        amount=100,
-                        reason=BlockcoinReason.referral,
-                        meta={"referred_by": str(referred_by_id)},
-                    )
-                )
-                user.blockcoin_balance += 100
+            _grant_referral_bonus(db, user)
 
             db.commit()
             db.refresh(user)

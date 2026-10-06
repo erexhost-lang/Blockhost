@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 import tempfile
@@ -247,7 +248,7 @@ async def import_version_zip(
         extract_dir = tmpdir / "extract"
         extract_dir.mkdir(parents=True, exist_ok=True)
         try:
-            safe_extract_zip(zip_path, extract_dir)
+            await asyncio.to_thread(safe_extract_zip, zip_path, extract_dir)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid zip: {e}")
 
@@ -264,7 +265,7 @@ async def import_version_zip(
             raise HTTPException(status_code=400, detail="Zip did not contain bedrock_server/bedrock_server.exe")
 
         if dest.exists():
-            shutil.rmtree(dest)
-        shutil.move(str(extract_dir), str(dest))
+            await asyncio.to_thread(shutil.rmtree, dest)
+        await asyncio.to_thread(shutil.move, str(extract_dir), str(dest))
 
     return {"status": "ok", "version": version, "path": str(dest)}

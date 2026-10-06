@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from blockhost_backend.api.deps import get_current_user, authenticate_ws_user, upload_rate_limit
 from blockhost_backend.database.db import get_db
+from blockhost_backend.services.audit import record_audit
 from blockhost_backend.database.schema import (
     AppDeployment, CustomDomain, DomainStatus, DeploymentState, HealthStatus,
     User, Node, DeploymentKind, SourceType, DeploymentRevision, RevisionTrigger,
@@ -26,6 +27,10 @@ from blockhost_backend.config.config_manager import get_settings, resolve_data_p
 from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.provisioning import provision_resource
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
+from blockhost_backend.services.node_auth import agent_bearer
+from blockhost_backend.services.agent_client import agent_ws_url as agent_ws_url_for
+from blockhost_backend.services.agent_client import dispatch_task
 
 logger = logging.getLogger(__name__)
 
@@ -322,7 +327,7 @@ def create_deployment(
     # the source bundle has been uploaded; provisioning now would start a
     # nonexistent image. GitHub/image sources still provision immediately.
     if payload.source_type != SourceType.upload:
-        background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
+        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(dep.id))
 
     return dep
 
@@ -449,7 +454,7 @@ def restart_deployment(
 
     # Provision in the background so deploy clients (Trivia studio, Tiaga) get an
     # immediate response with state=building and can poll GET /{id} for progress.
-    background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
+    dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(dep.id))
     db.refresh(dep)
     return dep
 
@@ -468,7 +473,7 @@ def stop_deployment(
             if node and node.ip_address:
                 settings = get_settings()
                 agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
-                httpx.post(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
         except Exception as e:
             logger.error("Failed to stop deployment %s: %s", dep.id, e)
     dep.state = DeploymentState.suspended
@@ -550,14 +555,14 @@ def delete_deployment(
         if node and node.ip_address:
             try:
                 agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
-                httpx.post(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
             except Exception as e:
                 logger.warning("Failed to stop container for deployment %s during delete: %s", dep.id, e)
             
             # Clean up the volume on the agent
             try:
                 vol_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/delete-volume"
-                httpx.post(vol_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=10.0)
+                httpx.post(vol_url, headers=agent_headers(node), timeout=10.0)
             except Exception as e:
                 logger.warning("Failed to delete volume for deployment %s: %s", dep.id, e)
 
@@ -587,6 +592,8 @@ def delete_deployment(
         logger.warning("Failed to cancel billing for deployment %s: %s", dep.id, e)
 
     # 4. Delete all revisions, domains, and the deployment itself (cascade handles revisions + domains)
+    record_audit(db, actor=user, action="deployment.delete", resource_type="app_deployment",
+                 resource_id=str(dep.id), meta={"name": dep.name}, request=None)
     db.delete(dep)
     db.commit()
     return None
@@ -654,7 +661,7 @@ def update_env_vars(
         )
         db.add(revision)
         db.commit()
-        background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
+        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(dep.id))
     else:
         db.commit()
     
@@ -688,7 +695,7 @@ def delete_env_var(
         )
         db.add(revision)
         db.commit()
-        background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
+        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(dep.id))
     else:
         db.commit()
     
@@ -749,7 +756,7 @@ def get_deployment_logs(
     try:
         settings = get_settings()
         agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/logs?type={type}&tail={tail}"
-        response = httpx.get(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=5.0)
+        response = httpx.get(agent_url, headers=agent_headers(node), timeout=5.0)
         response.raise_for_status()
         data = response.json()
         # Normalize response format
@@ -798,7 +805,7 @@ async def ws_deployment_logs_proxy(
     await websocket.accept()
     settings = get_settings()
 
-    agent_ws_url = f"ws://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/logs/ws?token={settings.worker_agent_token}"
+    agent_ws_url = agent_ws_url_for(node, f"/agent/deployments/{dep.id}/logs/ws") + f"?token={agent_bearer(node)}"
 
     import websockets
     try:
@@ -855,7 +862,7 @@ def get_metrics(
     try:
         settings = get_settings()
         agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/metrics"
-        response = httpx.get(agent_url, headers={"Authorization": f"Bearer {settings.worker_agent_token}"}, timeout=5.0)
+        response = httpx.get(agent_url, headers=agent_headers(node), timeout=5.0)
         response.raise_for_status()
         return response.json()
     except Exception as e:
@@ -920,7 +927,7 @@ async def github_webhook(
     db.commit()
     db.refresh(dep)
     
-    background_tasks.add_task(provision_resource, "app_deployment", str(dep.id))
+    dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(dep.id))
     logger.info("Triggered auto-deploy for %s via webhook (commit: %s)", dep.id, commit_sha)
     
     return {"status": "accepted", "message": "Deployment triggered"}

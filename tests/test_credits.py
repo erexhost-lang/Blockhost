@@ -203,6 +203,94 @@ def test_spend_requires_internal_token(mock_db):
     assert resp.status_code in (401, 403)
 
 
+def test_spend_clamps_to_balance(mock_db):
+    """A residual balance settles the in-flight prompt down to exactly zero — never negative, never free."""
+    from blockhost_backend.database.schema import ProcessedSpendKey, User as UserModel
+
+    _override_internal_auth()
+    user = _user(balance=5)  # spend would cost 75 credits
+
+    def db_get(model, key):
+        if model is ProcessedSpendKey:
+            return None
+        if model is UserModel:
+            return user
+        return None
+
+    mock_db.get.side_effect = db_get
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = [_price()]
+    mock_db.execute.return_value = result
+
+    resp = client.post("/api/internal/credits/spend", json=_spend_body())
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["charged_credits"] == 5
+    assert data["balance"] == 0
+    assert user.blockcoin_balance == 0
+    rows = _ledger_rows(mock_db)
+    assert len(rows) == 1
+    assert rows[0].amount == -5
+    assert rows[0].meta["requested_credits"] == 75
+
+
+# --- internal token split ------------------------------------------------------
+
+
+def _creds(token: str):
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+
+
+def _internal_settings(internal: str, fleet: str, production_mode: bool = False):
+    settings = MagicMock()
+    settings.internal_api_token = internal
+    settings.worker_agent_token = fleet
+    settings.production_mode = production_mode
+    return settings
+
+
+def test_internal_token_preferred_over_fleet_token():
+    from blockhost_backend.api.internal import verify_internal_token
+    from fastapi import HTTPException
+
+    with patch("blockhost_backend.api.internal.get_settings", return_value=_internal_settings("new-token", "fleet-token")):
+        verify_internal_token(_creds("new-token"))  # accepted
+        with pytest.raises(HTTPException):
+            verify_internal_token(_creds("fleet-token"))  # fleet token no longer valid here
+
+
+def test_internal_token_falls_back_to_fleet_token():
+    from blockhost_backend.api.internal import verify_internal_token
+
+    with patch("blockhost_backend.api.internal.get_settings", return_value=_internal_settings("", "fleet-token")):
+        verify_internal_token(_creds("fleet-token"))  # transitional legacy acceptance (dev only)
+
+
+def test_internal_token_rejects_fleet_token_in_production():
+    """PRODUCTION_MODE must fail closed: the worker token (whose dev default
+    is publicly known) must never open /api/internal/*."""
+    from blockhost_backend.api.internal import verify_internal_token
+    from fastapi import HTTPException
+
+    with patch(
+        "blockhost_backend.api.internal.get_settings",
+        return_value=_internal_settings("", "fleet-token", production_mode=True),
+    ):
+        with pytest.raises(HTTPException):
+            verify_internal_token(_creds("fleet-token"))
+
+
+def test_internal_token_rejects_when_nothing_configured():
+    from blockhost_backend.api.internal import verify_internal_token
+    from fastapi import HTTPException
+
+    with patch("blockhost_backend.api.internal.get_settings", return_value=_internal_settings("", "")):
+        with pytest.raises(HTTPException):
+            verify_internal_token(_creds("anything"))
+
+
 # --- Paddle webhook credit packs ----------------------------------------------
 
 

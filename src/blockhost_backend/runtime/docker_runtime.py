@@ -211,10 +211,18 @@ class DockerRuntime:
         )
 
         host_port = self._extract_host_port(container, internal_port)
-        
-        # Wait a short bit to ensure it doesn't immediately crash
-        time.sleep(2.0)
-        container.reload()
+
+        # Bounded wait (max ~2s) to ensure it doesn't immediately crash; exits
+        # early the moment the container is seen dead instead of always
+        # sleeping the full duration.
+        deadline = time.time() + 2.0
+        while True:
+            container.reload()
+            if container.status != "running":
+                break
+            if time.time() >= deadline:
+                break
+            time.sleep(0.5)
         if container.status != "running":
             logger.error("Container %s failed to start. Status: %s", container_name, container.status)
             logs = container.logs(tail=50).decode('utf-8', errors='replace')

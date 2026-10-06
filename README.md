@@ -92,7 +92,7 @@ A beautiful, highly interactive cross-platform dashboard built with **Flutter**.
 
 ---
 
-## 🌐 Unified Developer Ecosystem (Trivia & Tiaga CLI)
+## 🌐 Unified Developer Ecosystem (Blockhost Studio & Blockhost CLI)
 
 Blockhost functions as the central cloud compute and identity layer for a modern 3-tier developer platform:
 
@@ -104,20 +104,20 @@ Blockhost functions as the central cloud compute and identity layer for a modern
                                  │
            ┌─────────────────────┴─────────────────────┐
            ▼                                           ▼
- ┌───────────────────┐                       ┌───────────────────┐
- │    TRIVIA WEB     │                       │     TIAGA CLI     │
- │  AI Vibe-Coding   │  ◄── `tiaga pull` ──  │  Terminal Coding  │
- │  Rapid Prototypes │  ── `tiaga deploy` ─► │  & Local Dev Loop │
- └───────────────────┘                       └───────────────────┘
+ ┌───────────────────────┐                   ┌───────────────────┐
+ │   BLOCKHOST STUDIO    │                   │   BLOCKHOST CLI   │
+ │   AI Vibe-Coding      │  ◄── `bh pull` ── │  Terminal Coding  │
+ │   Rapid Prototypes    │  ── `bh deploy` ─►│  & Local Dev Loop │
+ └───────────────────────┘                   └───────────────────┘
 ```
 
 ### 1. Single Sign-On (SSO) Architecture
 - **Single Source of Truth**: The Blockhost Control Plane PostgreSQL database houses the primary `users` table (`id`, `email`, `auth_hash`, `nickname`, `email_verified_at`, `blockcoin_balance`).
-- **Zero-Friction Authentication**: An account registered on Blockhost works instantly on Trivia web and Tiaga terminal CLI (`tiaga login`), and vice versa.
+- **Zero-Friction Authentication**: An account registered on Blockhost works instantly on Blockhost Studio and Blockhost CLI (`bh login`), and vice versa.
 - **Argon2id + Email Verification**: Accounts are secured with modern Argon2 password hashing and require 6-digit email OTP verification before activation.
-- **Shared JWT Tokens**: A unified HMAC-SHA256 token format allows seamless authorization across both web and terminal clients.
+- **Shared JWT Tokens**: A unified HMAC-SHA256 and RS256 JWKS token format allows seamless authorization across web, studio, and terminal clients.
 
 ### 2. Developer Flywheel
-1. **Explore & Generate**: Users prototype web applications using natural language in **Trivia**.
-2. **Develop Locally**: Developers pull code locally to hack offline using **Tiaga CLI** (`tiaga pull`, `tiaga dev`).
-3. **Deploy Instantly**: Running `tiaga deploy` bundles the application, contacts Blockhost, provisions isolated Docker containers, mounts persistent EFS storage, and configures auto-renewing SSL certificates via Caddy.
+1. **Explore & Generate**: Users prototype web applications using natural language in **Blockhost Studio**.
+2. **Develop Locally**: Developers pull code locally to hack offline using **Blockhost CLI** (`bh pull`, `bh dev`).
+3. **Deploy Instantly**: Running `bh deploy` bundles the application, contacts Blockhost Cloud, provisions isolated Docker containers, mounts persistent EFS storage, and configures auto-renewing SSL certificates via Caddy.

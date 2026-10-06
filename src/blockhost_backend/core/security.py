@@ -46,6 +46,8 @@ def _create_token(*, subject: str, expires_seconds: int, token_type: str) -> str
         "exp": int((now + timedelta(seconds=expires_seconds)).timestamp()),
         "jti": str(uuid.uuid4()),
     }
+    if settings.jwt_private_key:
+        return jwt.encode(payload, settings.jwt_private_key, algorithm="RS256", headers={"kid": settings.jwt_key_id})
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
@@ -64,7 +66,13 @@ class TokenError(Exception):
 def decode_token(token: str, *, expected_type: str) -> dict:
     settings = get_settings()
     try:
-        payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") == "RS256" and settings.jwt_public_key:
+            payload = jwt.decode(token, settings.jwt_public_key, algorithms=["RS256"])
+        else:
+            if header.get("alg") == "RS256":
+                raise JWTError("RS256 token but no public key configured")
+            payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
     except JWTError as e:
         raise TokenError("Invalid token") from e
     # Accept legacy Trivia tokens that omit `type` as access tokens so one JWT

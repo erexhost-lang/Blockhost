@@ -797,6 +797,9 @@ class Node(Base):
     status_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     agent_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Fernet-encrypted per-node token (EncryptedString) so the control plane can
+    # authenticate to THIS node's agent without the shared fleet token.
+    agent_token_encrypted: Mapped[str | None] = mapped_column(EncryptedString(2048), nullable=True)
 
     tier: Mapped[NodeTier] = mapped_column(Enum(NodeTier), nullable=False, default=NodeTier.shared)
 
@@ -989,3 +992,32 @@ class ProviderNodePool(Base):
     enabled_products: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class AuditLog(Base):
+    """Tamper-evident trail for security-relevant mutations (admin + lifecycle)."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    actor_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    meta: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    ip: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class FailedJob(Base):
+    """Dead-letter record for Celery tasks that exhausted their retries."""
+
+    __tablename__ = "failed_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    task: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    args_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

@@ -17,6 +17,8 @@ from blockhost_backend.runtime.interface import (
     RuntimeStatus,
 )
 from blockhost_backend.runtime.systemd_runtime import SystemdRuntime
+from blockhost_backend.services.agent_client import agent_base_url
+from blockhost_backend.services.node_auth import agent_bearer
 
 _RUNTIME_CACHE_TTL_SECONDS = 30.0
 
@@ -40,9 +42,7 @@ class NodeRouter(Runtime):
         self._cache_ttl = 10.0  # seconds
 
     def _get_agent_runtime(self, node: Node) -> AgentRuntime:
-        agent_token = get_settings().worker_agent_token
-        agent_base_url = f"http://{node.ip_address}:{node.agent_port}"
-        return AgentRuntime(agent_base_url=agent_base_url, agent_token=agent_token)
+        return AgentRuntime(agent_base_url=agent_base_url(node), agent_token=agent_bearer(node))
 
     def _get_runtime(self, server_id: str) -> Runtime:
         import time

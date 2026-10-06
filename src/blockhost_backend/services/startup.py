@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager, contextmanager
+
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.config.production import validate_production_settings
@@ -14,6 +17,37 @@ from blockhost_backend.services.startup_reconciliation import reconcile_server_r
 
 logger = logging.getLogger(__name__)
 
+# Arbitrary session-level advisory lock id serializing startup seeding across
+# all API workers and the worker process on Postgres.
+_STARTUP_LOCK_ID = 0x626C_6B68  # "blkh"
+
+
+@contextmanager
+def _startup_advisory_lock():
+    """Serialize startup seeding across processes (Postgres only).
+
+    Multiple uvicorn workers and the worker container each run
+    bootstrap_application_data(); without the lock their get-or-create seeds
+    can race into unique violations and crash a worker's lifespan. SQLite
+    (local dev, single process) has no advisory locks — yield straight through.
+    """
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    raw = engine.raw_connection()
+    try:
+        cur = raw.cursor()
+        cur.execute("SELECT pg_advisory_lock(%s)", (_STARTUP_LOCK_ID,))
+        cur.close()
+        try:
+            yield
+        finally:
+            cur = raw.cursor()
+            cur.execute("SELECT pg_advisory_unlock(%s)", (_STARTUP_LOCK_ID,))
+            cur.close()
+    finally:
+        raw.close()
+
 
 def bootstrap_database() -> None:
     settings = get_settings()
@@ -22,19 +56,50 @@ def bootstrap_database() -> None:
     if settings.production_mode and engine.dialect.name != "postgresql":
         raise RuntimeError("Production requires PostgreSQL. Run: alembic upgrade head")
 
+def _bootstrap_admin_from_env(db) -> None:
+    """Promote ADMIN_EMAIL to is_admin at startup (idempotent; skips when any admin exists)."""
+    import logging as _logging
+    import os as _os
+
+    email = (_os.environ.get("ADMIN_EMAIL") or "").strip().lower()
+    if not email:
+        return
+    from sqlalchemy import func, select, update as _update
+
+    from blockhost_backend.database.schema import User
+
+    admin_count = db.scalar(select(func.count(User.id)).where(User.is_admin == True))  # noqa: E712
+    if admin_count:
+        return
+    result = db.execute(_update(User).where(func.lower(User.email) == email).values(is_admin=True))
+    db.commit()
+    if result.rowcount:
+        _logging.getLogger(__name__).info("Promoted %s to admin via ADMIN_EMAIL", email)
+
+
 def bootstrap_application_data() -> None:
     db = SessionLocal()
     try:
-        seed_default_billing_plans(db)
-        from blockhost_backend.services.platform_billing import seed_platform_plans
-        seed_platform_plans(db)
-        from blockhost_backend.api.credits_internal import seed_model_prices
-        seed_model_prices(db)
-        reconciled = reconcile_server_runtime_state(db)
-        if reconciled:
-            logger.warning(
-                "Startup reconciliation: marked %d server(s) suspended (process not running)",
-                reconciled,
-            )
+        _bootstrap_admin_from_env(db)
+    except Exception:
+        pass
+    try:
+        with _startup_advisory_lock():
+            seed_default_billing_plans(db)
+            from blockhost_backend.services.platform_billing import seed_platform_plans
+            seed_platform_plans(db)
+            from blockhost_backend.api.credits_internal import seed_model_prices
+            seed_model_prices(db)
+            reconciled = reconcile_server_runtime_state(db)
+            if reconciled:
+                logger.warning(
+                    "Startup reconciliation: marked %d server(s) suspended (process not running)",
+                    reconciled,
+                )
+    except IntegrityError:
+        # Belt-and-suspenders for SQLite/dev where no advisory lock exists: a
+        # concurrent process won the seed insert first; existing data is fine.
+        db.rollback()
+        logger.warning("Startup seeding raced with another process; proceeding with existing data.")
     finally:
         db.close()

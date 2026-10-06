@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import Link from 'next/link';
 import { motion, useScroll, useTransform } from 'framer-motion';
 import {
   ArrowRight,
@@ -309,13 +310,13 @@ export default function HomePage() {
             transition={{ duration: 0.6, delay: 0.34, ease: [0.21, 0.47, 0.32, 0.98] }}
             className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row"
           >
-            <a
-              href="http://localhost:8000/register"
+            <Link
+              href="/register"
               className="cta-glow inline-flex w-full items-center justify-center gap-2 rounded-xl bg-white px-7 py-3.5 text-sm font-semibold text-black transition-colors hover:bg-zinc-200 sm:w-auto"
             >
               <Rocket className="h-4 w-4" />
               Start Deploying
-            </a>
+            </Link>
             <a
               href="https://github.com/seems/blockhost-cli"
               target="_blank"
@@ -494,8 +495,8 @@ export default function HomePage() {
                     {t.period && <span className="text-sm text-zinc-500">{t.period}</span>}
                   </div>
                   <p className="mt-3 text-sm text-zinc-400">{t.tagline}</p>
-                  <a
-                    href="http://localhost:8000/register"
+                  <Link
+                    href="/register"
                     className={`mt-6 inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-colors ${
                       t.featured
                         ? 'cta-glow bg-white text-black hover:bg-zinc-200'
@@ -504,7 +505,7 @@ export default function HomePage() {
                   >
                     {t.cta}
                     <ArrowRight className="h-3.5 w-3.5" />
-                  </a>
+                  </Link>
                   <ul className="mt-7 space-y-3">
                     {t.features.map((f) => (
                       <li key={f} className="flex gap-2.5 text-sm text-zinc-300">
@@ -539,13 +540,13 @@ export default function HomePage() {
               Push your code — or just describe it. Your containers are seconds away.
             </p>
             <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
-              <a
-                href="http://localhost:8000/register"
+              <Link
+                href="/register"
                 className="cta-glow inline-flex items-center justify-center gap-2 rounded-xl bg-white px-7 py-3.5 text-sm font-semibold text-black transition-colors hover:bg-zinc-200"
               >
                 Get Started
                 <ArrowRight className="h-4 w-4" />
-              </a>
+              </Link>
               <a
                 href="https://github.com/seems/blockhost-cli"
                 target="_blank"

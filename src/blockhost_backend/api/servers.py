@@ -15,7 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from blockhost_backend.api.deps import authenticate_ws_user, get_current_user
+from blockhost_backend.api.deps import authenticate_ws_user, get_current_user, api_rate_limit
 from blockhost_backend.api.schemas import (
     BanCheckResponse,
     BanCreateRequest,
@@ -59,9 +59,13 @@ from blockhost_backend.services.billing import BillingError
 from blockhost_backend.services.node_capacity import refresh_node_allocated_ram, select_best_node
 from blockhost_backend.services.plan_limits import clamp_max_players
 from blockhost_backend.services.s3_storage import delete_migration_snapshot
+from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
+from blockhost_backend.services.audit import record_audit
+from blockhost_backend.services.node_auth import agent_bearer
+from blockhost_backend.services.agent_client import dispatch_task
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/servers", tags=["servers"])
+router = APIRouter(dependencies=[Depends(api_rate_limit)], prefix="/api/servers", tags=["servers"])
 
 _ORCHESTRATOR = get_server_lifecycle_orchestrator()
 _STATS_SNAPSHOT_TTL_SECONDS = 5.0
@@ -998,8 +1002,8 @@ def reprovision_java_server(
     server.state = ServerState.provisioning
     db.commit()
 
-    background_tasks.add_task(
-        _provision_java_server,
+    dispatch_task(
+        "blockhost_backend.worker.tasks.provision_java_server",
         str(server.id),
         jar_url,
         str(jar_path),
@@ -1040,8 +1044,8 @@ def switch_server_software(
                 node = db.get(Node, server.node_id)
                 if node:
                     settings = get_settings()
-                    base = f"http://{node.ip_address}:{node.agent_port}"
-                    headers = {"Authorization": f"Bearer {settings.worker_agent_token}"}
+                    base = agent_base_url(node)
+                    headers = agent_headers(node)
                     import httpx
                     httpx.post(f"{base}/agent/servers/{server.id}/clear-jars", headers=headers, timeout=10.0)
             except Exception as e:
@@ -1316,12 +1320,14 @@ def delete_server(
                 from blockhost_backend.runtime.agent_runtime import AgentRuntime
 
                 AgentRuntime(
-                    agent_base_url=f"http://{node.ip_address}:{node.agent_port}",
-                    agent_token=get_settings().worker_agent_token,
+                    agent_base_url=agent_base_url(node),
+                    agent_token=agent_bearer(node),
                 ).purge_server_data(sid)
             except Exception:
                 logger.exception("Failed to purge agent data for %s on node %s", sid, node.name)
 
+    record_audit(db, actor=user, action="server.delete", resource_type="server",
+                 resource_id=sid, meta={"name": server.name, "owner_id": str(owner_id)}, request=None)
     db.delete(server)
     db.commit()
 

@@ -130,11 +130,21 @@ def spend_credits(
             detail=f"No active price configured for model '{body.model}'",
         )
 
-    charged = price_spend(price, body.prompt_tokens, body.completion_tokens)
+    requested = price_spend(price, body.prompt_tokens, body.completion_tokens)
     if user.blockcoin_balance <= 0:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail="Insufficient credit balance",
+        )
+
+    # Settle at most down to zero: a user with a residual balance finishes the
+    # in-flight prompt but never goes negative and never gets it fully free.
+    charged = requested
+    if charged > user.blockcoin_balance:
+        charged = user.blockcoin_balance
+        logger.warning(
+            "Spend clamped for user %s: requested %d credits, balance %d (model %s, key %s)",
+            user.id, requested, user.blockcoin_balance, body.model, body.idempotency_key,
         )
 
     # Row-lock the user so concurrent spends cannot overdraw (Postgres; no-op on SQLite).
@@ -153,6 +163,7 @@ def spend_credits(
                 "product": body.product,
                 "idempotency_key": body.idempotency_key,
                 "model_price_id": str(price.id),
+                "requested_credits": requested,
             },
         )
     )
@@ -165,6 +176,71 @@ def spend_credits(
     )
     db.commit()
     return SpendResponse(balance=user.blockcoin_balance, charged_credits=charged)
+
+
+class SpendFlatRequest(BaseModel):
+    """Flat-credit spend for non-metered products (e.g. VPS orders).
+
+    Unlike /spend, the caller decides the amount: the product has already
+    priced the order and Blockhost just settles the wallet.
+    """
+
+    user_id: uuid.UUID
+    credits: int = Field(ge=1)
+    idempotency_key: str = Field(min_length=8, max_length=160)
+    product: str = Field(default="vps", max_length=40)
+    meta: dict | None = None
+
+
+@router.post("/spend-flat", response_model=SpendResponse)
+def spend_flat_credits(
+    body: SpendFlatRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+) -> SpendResponse:
+    settings = get_settings()
+    check_rate_limit(
+        f"rl:internal-credits:{body.user_id}",
+        limit=settings.rate_limit_auth_per_minute,
+        window_seconds=60,
+    )
+
+    replay = db.get(ProcessedSpendKey, body.idempotency_key)
+    if replay is not None:
+        return SpendResponse(balance=replay.balance_after, charged_credits=replay.charged_credits)
+
+    db.execute(select(User).where(User.id == body.user_id).with_for_update())
+    user = db.get(User, body.user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if user.blockcoin_balance < body.credits:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=f"Insufficient credit balance: need {body.credits}, have {user.blockcoin_balance}",
+        )
+
+    user.blockcoin_balance -= body.credits
+    db.add(
+        BlockcoinTransaction(
+            user_id=user.id,
+            amount=-body.credits,
+            reason=BlockcoinReason.server_hosting,
+            meta={
+                "product": body.product,
+                "idempotency_key": body.idempotency_key,
+                **(body.meta or {}),
+            },
+        )
+    )
+    db.add(
+        ProcessedSpendKey(
+            key=body.idempotency_key,
+            charged_credits=body.credits,
+            balance_after=user.blockcoin_balance,
+        )
+    )
+    db.commit()
+    return SpendResponse(balance=user.blockcoin_balance, charged_credits=body.credits)
 
 
 @router.get("/balance/{user_id}")
