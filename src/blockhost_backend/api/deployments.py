@@ -25,7 +25,10 @@ from blockhost_backend.database.schema import (
 )
 import httpx
 from blockhost_backend.config.config_manager import get_settings, resolve_data_path
-from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
+try:
+    from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
+except ImportError:
+    from blockhost_backend.services.plan_limits import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.provisioning import provision_resource
 from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
@@ -382,9 +385,8 @@ def resolve_deployment_target(
     # Select least-loaded ONLINE node where node_type == SHARED_POOL and owner_user_id IS NULL
     candidate_nodes = db.execute(
         select(Node).where(
-            Node.status.in_([NodeState.online, "online", "ONLINE"]),
-            Node.status.not_in([NodeState.reclaimable, "reclaimable", "RECLAIMABLE"]),
-            Node.node_type.in_([NodeType.SHARED_POOL, "SHARED_POOL"]),
+            Node.status == NodeState.online,
+            Node.node_type == NodeType.SHARED_POOL,
             Node.owner_user_id.is_(None),
         ).order_by(Node.allocated_ram_mb.asc(), Node.used_ram_mb.asc())
     ).scalars().all()
@@ -847,17 +849,18 @@ def delete_deployment(
             logger.warning("Failed to unregister domain %s: %s", d.domain, e)
 
     # 3. Cancel any billing subscriptions linked to this resource
-    try:
-        subs = db.execute(
-            select(BillingSubscription).where(
-                BillingSubscription.resource_type == "app_deployment",
-                BillingSubscription.resource_id == dep.id,
-            )
-        ).scalars().all()
-        for sub in subs:
-            sub.status = BillingSubscriptionStatus.cancelled
-    except Exception as e:
-        logger.warning("Failed to cancel billing for deployment %s: %s", dep.id, e)
+    if BillingSubscription is not None:
+        try:
+            subs = db.execute(
+                select(BillingSubscription).where(
+                    BillingSubscription.resource_type == "app_deployment",
+                    BillingSubscription.resource_id == dep.id,
+                )
+            ).scalars().all()
+            for sub in subs:
+                sub.status = BillingSubscriptionStatus.cancelled
+        except Exception as e:
+            logger.warning("Failed to cancel billing for deployment %s: %s", dep.id, e)
 
     # 4. Clean up archived source bundles
     try:

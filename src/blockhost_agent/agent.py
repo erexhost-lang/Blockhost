@@ -309,18 +309,23 @@ async def _docker_prune_loop() -> None:
         try:
             logger.info("Running automatic Docker image prune...")
             import subprocess
-            result = await asyncio.to_thread(
-                subprocess.run,
-                ["docker", "image", "prune", "-a", "-f", "--filter", "until=24h"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                logger.info("Docker prune successful: %s", result.stdout.strip())
-            else:
-                logger.error("Docker prune failed: %s", result.stderr.strip())
+            import shutil
+            if shutil.which("docker"):
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    ["docker", "image", "prune", "-a", "-f", "--filter", "until=24h"],
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode == 0:
+                    logger.info("Docker prune successful: %s", result.stdout.strip())
+                else:
+                    logger.error("Docker prune failed: %s", result.stderr.strip())
+            elif hasattr(docker_runtime, "client") and docker_runtime.client:
+                await asyncio.to_thread(docker_runtime.client.images.prune)
+                logger.info("Docker prune completed via Docker API")
         except Exception as e:
-            logger.error("Error running docker prune loop: %s", e)
+            logger.warning("Error running docker prune loop: %s", e)
 
         # Sleep for 24 hours
         await asyncio.sleep(24 * 60 * 60)
@@ -2568,7 +2573,10 @@ class RestoreArchivePayload(BaseModel):
 
 @app.post("/agent/evacuation/archive")
 def agent_create_node_archive(payload: CreateArchivePayload, _token: str = Depends(verify_token)) -> Any:
-    from blockhost_agent.evacuator import create_node_archive
+    try:
+        from blockhost_agent.evacuator import create_node_archive
+    except ImportError:
+        raise HTTPException(status_code=501, detail="Node evacuation is only available in Reseller edition.")
     try:
         return create_node_archive(
             user_id=payload.user_id,
@@ -2586,7 +2594,10 @@ def agent_create_node_archive(payload: CreateArchivePayload, _token: str = Depen
 
 @app.post("/agent/evacuation/restore")
 def agent_restore_node_archive(payload: RestoreArchivePayload, _token: str = Depends(verify_token)) -> Any:
-    from blockhost_agent.evacuator import restore_node_archive
+    try:
+        from blockhost_agent.evacuator import restore_node_archive
+    except ImportError:
+        raise HTTPException(status_code=501, detail="Node evacuation is only available in Reseller edition.")
     try:
         return restore_node_archive(
             user_id=payload.user_id,

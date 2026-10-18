@@ -132,7 +132,7 @@ def test_lemon_squeezy_successful_activation(tmp_path: Path):
 
 def test_lemon_squeezy_validate_with_cached_instance(tmp_path: Path):
     cache_file = tmp_path / "license_cache.json"
-    instance_name, secret = get_machine_fingerprint()
+    instance_name, _ = get_machine_fingerprint()
     key = "LK-VALIDATE-SUCCESS"
 
     with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file):
@@ -140,13 +140,13 @@ def test_lemon_squeezy_validate_with_cached_instance(tmp_path: Path):
             license_key=key,
             instance_id="inst-cached-99",
             instance_name=instance_name,
-            secret=secret,
         )
         # Fast-forward cache timestamp so age is > 24 hours (triggering online validate)
         raw_json = json.loads(cache_file.read_text(encoding="utf-8"))
         raw_json["data"]["cached_at"] = time.time() - (25 * 3600)
-        from blockhost_backend.services.license_guard import _sign_payload
-        raw_json["signature"] = _sign_payload(json.dumps(raw_json["data"], sort_keys=True), secret)
+        raw_json["data"]["last_online_validation"] = time.time() - (25 * 3600)
+        from blockhost_backend.services.license_guard import _sign_payload, RELEASE_SIGNING_SECRET
+        raw_json["signature"] = _sign_payload(json.dumps(raw_json["data"], sort_keys=True), RELEASE_SIGNING_SECRET)
         cache_file.write_text(json.dumps(raw_json), encoding="utf-8")
 
         with patch("httpx.Client.post") as mock_post:
@@ -166,7 +166,7 @@ def test_lemon_squeezy_validate_with_cached_instance(tmp_path: Path):
 
 def test_lemon_squeezy_fresh_cache_avoids_network(tmp_path: Path):
     cache_file = tmp_path / "license_cache.json"
-    instance_name, secret = get_machine_fingerprint()
+    instance_name, _ = get_machine_fingerprint()
     key = "LK-FRESH-KEY"
 
     with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file):
@@ -174,7 +174,6 @@ def test_lemon_squeezy_fresh_cache_avoids_network(tmp_path: Path):
             license_key=key,
             instance_id="inst-fresh-01",
             instance_name=instance_name,
-            secret=secret,
         )
 
         with patch("httpx.Client.post") as mock_post:
@@ -186,7 +185,7 @@ def test_lemon_squeezy_fresh_cache_avoids_network(tmp_path: Path):
 
 def test_lemon_squeezy_offline_grace_fallback(tmp_path: Path):
     cache_file = tmp_path / "license_cache.json"
-    instance_name, secret = get_machine_fingerprint()
+    instance_name, _ = get_machine_fingerprint()
     key = "LK-OFFLINE-KEY"
 
     with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file):
@@ -194,13 +193,13 @@ def test_lemon_squeezy_offline_grace_fallback(tmp_path: Path):
             license_key=key,
             instance_id="inst-offline-01",
             instance_name=instance_name,
-            secret=secret,
         )
         # Advance age > 24 hours to trigger online attempt
         raw_json = json.loads(cache_file.read_text(encoding="utf-8"))
         raw_json["data"]["cached_at"] = time.time() - (30 * 3600)
-        from blockhost_backend.services.license_guard import _sign_payload
-        raw_json["signature"] = _sign_payload(json.dumps(raw_json["data"], sort_keys=True), secret)
+        raw_json["data"]["last_online_validation"] = time.time() - (30 * 3600)
+        from blockhost_backend.services.license_guard import _sign_payload, RELEASE_SIGNING_SECRET
+        raw_json["signature"] = _sign_payload(json.dumps(raw_json["data"], sort_keys=True), RELEASE_SIGNING_SECRET)
         cache_file.write_text(json.dumps(raw_json), encoding="utf-8")
 
         with patch("httpx.Client.post", side_effect=httpx.ConnectError("Network unreachable")):
@@ -209,10 +208,79 @@ def test_lemon_squeezy_offline_grace_fallback(tmp_path: Path):
             assert res["instance_id"] == "inst-offline-01"
 
 
-def test_lemon_squeezy_activation_rejected(tmp_path: Path):
+def test_license_cache_forged_with_old_derived_secret_rejected(tmp_path: Path):
+    """Proves that a cache forged with the old machine-derived secret is strictly rejected."""
+    cache_file = tmp_path / "license_cache.json"
+    instance_name, old_derived_secret = get_machine_fingerprint()
+    key = "LK-FORGED-MACHINE-KEY"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file):
+        # Attacker signs with old derived secret
+        save_license_cache(
+            license_key=key,
+            instance_id="inst-forged-99",
+            instance_name=instance_name,
+            secret=old_derived_secret,
+        )
+
+        # load_valid_license_cache using default baked-in secret MUST reject it
+        loaded = load_valid_license_cache(license_key=key, instance_name=instance_name)
+        assert loaded is None
+
+        # Activation with offline network also fails to use the forged cache
+        with patch("httpx.Client.post", side_effect=httpx.ConnectError("Network unreachable")):
+            with pytest.raises(LicenseValidationError) as exc:
+                activate_or_validate_license(key)
+            assert "no offline grace cache exists" in str(exc.value).lower()
+
+
+def test_license_cache_unactivated_rejected(tmp_path: Path):
+    """Proves that a cache not created after successful online activation is rejected."""
+    cache_file = tmp_path / "license_cache.json"
+    instance_name, _ = get_machine_fingerprint()
+    key = "LK-NOT-ACTIVATED-KEY"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file):
+        save_license_cache(
+            license_key=key,
+            instance_id="inst-fake-99",
+            instance_name=instance_name,
+            online_activated=False,
+        )
+        loaded = load_valid_license_cache(license_key=key, instance_name=instance_name)
+        assert loaded is None
+
+
+def test_license_cache_grace_expired_after_72_hours(tmp_path: Path):
+    """Proves that offline grace strictly expires after 72 hours and requires online check."""
+    cache_file = tmp_path / "license_cache.json"
+    instance_name, _ = get_machine_fingerprint()
+    key = "LK-72H-EXPIRED-KEY"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file):
+        save_license_cache(
+            license_key=key,
+            instance_id="inst-grace-99",
+            instance_name=instance_name,
+        )
+        raw_json = json.loads(cache_file.read_text(encoding="utf-8"))
+        raw_json["data"]["cached_at"] = time.time() - (73 * 3600)  # 73 hours
+        raw_json["data"]["last_online_validation"] = time.time() - (73 * 3600)
+        from blockhost_backend.services.license_guard import _sign_payload, RELEASE_SIGNING_SECRET
+        raw_json["signature"] = _sign_payload(json.dumps(raw_json["data"], sort_keys=True), RELEASE_SIGNING_SECRET)
+        cache_file.write_text(json.dumps(raw_json), encoding="utf-8")
+
+        with patch("httpx.Client.post", side_effect=httpx.ConnectError("Network unreachable")):
+            with pytest.raises(LicenseValidationError) as exc:
+                activate_or_validate_license(key)
+            assert "Offline grace period (72 hours) expired" in str(exc.value)
+
+
+def test_lemon_squeezy_activation_rejected_personal(tmp_path: Path):
     cache_file = tmp_path / "license_cache.json"
 
     with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file), \
+         patch("blockhost_backend.edition.EDITION", "personal"), \
          patch("httpx.Client.post") as mock_post:
 
         mock_resp = MagicMock()
@@ -228,6 +296,122 @@ def test_lemon_squeezy_activation_rejected(tmp_path: Path):
 
         assert "maximum 3 servers" in str(exc_info.value)
         assert "deactivate" in str(exc_info.value)
+
+
+def test_lemon_squeezy_activation_rejected_reseller(tmp_path: Path):
+    cache_file = tmp_path / "license_cache.json"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file), \
+         patch("blockhost_backend.edition.EDITION", "reseller"), \
+         patch("httpx.Client.post") as mock_post:
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 400
+        mock_resp.json.return_value = {
+            "activated": False,
+            "error": "This license key has reached its maximum activation limit of 5 servers.",
+        }
+        mock_post.return_value = mock_resp
+
+        with pytest.raises(LicenseValidationError) as exc_info:
+            activate_or_validate_license("LK-OVER-LIMIT")
+
+        assert "maximum 5 servers" in str(exc_info.value)
+        assert "deactivate" in str(exc_info.value)
+
+
+def test_lemon_squeezy_variant_personal_match(tmp_path: Path):
+    cache_file = tmp_path / "license_cache.json"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file), \
+         patch("blockhost_backend.edition.EDITION", "personal"), \
+         patch("blockhost_backend.services.license_guard.get_expected_store_and_product", return_value=(9999, 1234, 101)), \
+         patch("httpx.Client.post") as mock_post:
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "activated": True,
+            "license_key": {"status": "active"},
+            "instance": {"id": "inst-pers-1"},
+            "meta": {"store_id": 9999, "product_id": 1234, "variant_id": 101},
+        }
+        mock_post.return_value = mock_resp
+
+        res = activate_or_validate_license("LK-PERSONAL-OK")
+        assert res["status"] == "activated"
+        assert res["instance_id"] == "inst-pers-1"
+
+
+def test_lemon_squeezy_variant_personal_mismatch_rejected(tmp_path: Path):
+    cache_file = tmp_path / "license_cache.json"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file), \
+         patch("blockhost_backend.edition.EDITION", "personal"), \
+         patch("blockhost_backend.services.license_guard.get_expected_store_and_product", return_value=(9999, 1234, 101)), \
+         patch("httpx.Client.post") as mock_post:
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "activated": True,
+            "license_key": {"status": "active"},
+            "instance": {"id": "inst-1"},
+            "meta": {"store_id": 9999, "product_id": 1234, "variant_id": 102},  # Reseller variant on personal build
+        }
+        mock_post.return_value = mock_resp
+
+        with pytest.raises(LicenseValidationError) as exc_info:
+            activate_or_validate_license("LK-RESELLER-KEY")
+
+        assert str(exc_info.value) == "This key is for a different edition. Download the correct build from your Lemon Squeezy orders."
+
+
+def test_lemon_squeezy_variant_reseller_match(tmp_path: Path):
+    cache_file = tmp_path / "license_cache.json"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file), \
+         patch("blockhost_backend.edition.EDITION", "reseller"), \
+         patch("blockhost_backend.services.license_guard.get_expected_store_and_product", return_value=(9999, 1234, 102)), \
+         patch("httpx.Client.post") as mock_post:
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "activated": True,
+            "license_key": {"status": "active"},
+            "instance": {"id": "inst-res-1"},
+            "meta": {"store_id": 9999, "product_id": 1234, "variant_id": 102},
+        }
+        mock_post.return_value = mock_resp
+
+        res = activate_or_validate_license("LK-RESELLER-OK")
+        assert res["status"] == "activated"
+        assert res["instance_id"] == "inst-res-1"
+
+
+def test_lemon_squeezy_variant_reseller_mismatch_rejected(tmp_path: Path):
+    cache_file = tmp_path / "license_cache.json"
+
+    with patch("blockhost_backend.services.license_guard.get_license_cache_path", return_value=cache_file), \
+         patch("blockhost_backend.edition.EDITION", "reseller"), \
+         patch("blockhost_backend.services.license_guard.get_expected_store_and_product", return_value=(9999, 1234, 102)), \
+         patch("httpx.Client.post") as mock_post:
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "activated": True,
+            "license_key": {"status": "active"},
+            "instance": {"id": "inst-1"},
+            "meta": {"store_id": 9999, "product_id": 1234, "variant_id": 101},  # Personal variant on reseller build
+        }
+        mock_post.return_value = mock_resp
+
+        with pytest.raises(LicenseValidationError) as exc_info:
+            activate_or_validate_license("LK-PERSONAL-KEY")
+
+        assert str(exc_info.value) == "This key is for a different edition. Download the correct build from your Lemon Squeezy orders."
 
 
 def test_lemon_squeezy_reject_wrong_store_id(tmp_path: Path):

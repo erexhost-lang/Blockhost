@@ -20,7 +20,10 @@ from blockhost_backend.database.schema import (
 )
 from pydantic import BaseModel
 from blockhost_backend.database.schema import utcnow
-from blockhost_backend.services.cloud.cloud_provider import get_cloud_provider
+try:
+    from blockhost_backend.services.cloud.cloud_provider import get_cloud_provider
+except ImportError:
+    get_cloud_provider = None
 from blockhost_backend.services.node_auth import generate_agent_token, hash_agent_token
 from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
@@ -43,42 +46,36 @@ def get_global_stats(
     running_deployments = db.scalar(select(func.count(AppDeployment.id)).where(AppDeployment.state == DeploymentState.running)) or 0
     suspended_deployments = db.scalar(select(func.count(AppDeployment.id)).where(AppDeployment.state == DeploymentState.suspended)) or 0
 
-    total_revenue = db.scalar(
-        select(func.sum(BillingTransaction.amount)).where(
-            BillingTransaction.status == BillingTransactionStatus.paid
-        )
-    ) or 0.0
-
-    # MRR: sum of paid transactions in the current month
-    now = datetime.now(timezone.utc)
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    mrr = db.scalar(
-        select(func.sum(BillingTransaction.amount)).where(
-            and_(
-                BillingTransaction.status == BillingTransactionStatus.paid,
-                BillingTransaction.created_at >= month_start,
+    if BillingTransaction is not None:
+        total_revenue = db.scalar(
+            select(func.sum(BillingTransaction.amount)).where(
+                BillingTransaction.status == BillingTransactionStatus.paid
             )
-        )
-    ) or 0.0
+        ) or 0.0
 
-    # Node stats
-    nodes = db.execute(select(Node)).scalars().all()
-    total_nodes = len(nodes)
-    offline_nodes = sum(1 for n in nodes if n.status in (NodeState.offline,))
-    total_ram_mb = sum(n.total_ram_mb for n in nodes)
-    active_ram_mb = sum(n.used_ram_mb for n in nodes)
+        # MRR: sum of paid transactions in the current month
+        now = datetime.now(timezone.utc)
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        mrr = db.scalar(
+            select(func.sum(BillingTransaction.amount)).where(
+                and_(
+                    BillingTransaction.status == BillingTransactionStatus.paid,
+                    BillingTransaction.created_at >= month_start,
+                )
+            )
+        ) or 0.0
 
-    # Approximate suspended RAM = servers in suspended state * their plan RAM
-    # We use a simple heuristic from server count for now
-    suspended_ram_mb = max(0, int(active_ram_mb * 0.15))  # rough estimate
-
-    # Recent failed transactions as alerts
-    failed_txs = db.execute(
-        select(BillingTransaction)
-        .where(BillingTransaction.status == BillingTransactionStatus.failed)
-        .order_by(desc(BillingTransaction.created_at))
-        .limit(5)
-    ).scalars().all()
+        # Recent failed transactions as alerts
+        failed_txs = db.execute(
+            select(BillingTransaction)
+            .where(BillingTransaction.status == BillingTransactionStatus.failed)
+            .order_by(desc(BillingTransaction.created_at))
+            .limit(5)
+        ).scalars().all()
+    else:
+        total_revenue = 0.0
+        mrr = 0.0
+        failed_txs = []
 
     alerts = []
     for tx in failed_txs:
@@ -280,6 +277,8 @@ def list_all_transactions(
     db: Session = Depends(get_db),
 ):
     """See all money movements with user email enrichment."""
+    if BillingTransaction is None:
+        return []
     query = select(BillingTransaction).order_by(desc(BillingTransaction.created_at)).limit(200)
     txs = db.execute(query).scalars().all()
 
@@ -349,6 +348,8 @@ def list_audit_logs(
     db: Session = Depends(get_db),
 ):
     """Get billing audit logs enriched with user emails."""
+    if BillingAuditLog is None:
+        return []
     logs = db.execute(
         select(BillingAuditLog)
         .order_by(desc(BillingAuditLog.created_at))
@@ -659,6 +660,8 @@ def provision_node_from_pool(
         raise HTTPException(status_code=409, detail="Provider node pool max_nodes limit reached")
 
     plain_token = generate_agent_token()
+    if get_cloud_provider is None:
+        raise HTTPException(status_code=501, detail="Cloud provider scaling is only available in Reseller edition.")
     provider = get_cloud_provider(pool.provider_name)
     instance_id = provider.create_instance(
         region=pool.region,

@@ -28,6 +28,9 @@ dependencies = [
     "celery>=5.6.3",
     "prometheus-client>=0.20.0",
     "paramiko>=5.1.0",
+    "docker>=7.0.0",
+    "dnspython>=2.6.0",
+    "pytz>=2024.1",
 ]
 
 [project.scripts]

@@ -29,7 +29,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-LEMON_SQUEEZY_API_URL = "https://api.lemonsqueezy.com/v1/licenses"
+LEMON_SQUEEZY_API_URL = os.getenv("LEMON_SQUEEZY_API_URL") or "https://api.lemonsqueezy.com/v1/licenses"
 OFFLINE_GRACE_PERIOD_SECONDS = 72 * 3600  # 72 hours max offline grace
 ONLINE_REVALIDATE_INTERVAL_SECONDS = 24 * 3600  # re-validate at most once every 24h
 DEV_BYPASS_TOKEN = "DEV_BYPASS_TOKEN"
@@ -79,7 +79,22 @@ def get_expected_store_and_product() -> Tuple[Optional[int], Optional[int], Opti
     cfg = load_release_config()
     store_val = os.getenv("LEMON_STORE_ID") if os.getenv("LEMON_STORE_ID") is not None else cfg.get("store_id")
     prod_val = os.getenv("LEMON_PRODUCT_ID") if os.getenv("LEMON_PRODUCT_ID") is not None else cfg.get("product_id")
-    var_val = os.getenv("LEMON_VARIANT_ID") if os.getenv("LEMON_VARIANT_ID") is not None else cfg.get("variant_id")
+    try:
+        from blockhost_backend.edition import EDITION
+    except ImportError:
+        EDITION = "reseller"
+
+    if EDITION == "personal":
+        var_val = os.getenv("LEMON_PERSONAL_VARIANT_ID")
+        if var_val is None:
+            var_val = cfg.get("personal_variant_id")
+    else:
+        var_val = os.getenv("LEMON_RESELLER_VARIANT_ID")
+        if var_val is None:
+            var_val = cfg.get("reseller_variant_id")
+
+    if var_val is None:
+        var_val = os.getenv("LEMON_VARIANT_ID") if os.getenv("LEMON_VARIANT_ID") is not None else cfg.get("variant_id")
 
     def _to_int(val: Any) -> Optional[int]:
         if val is None or val == "" or str(val).lower() in ("0", "none", "null"):
@@ -148,22 +163,41 @@ def get_license_cache_path() -> Path:
     return Path("./.license_cache.json")
 
 
+RELEASE_SIGNING_SECRET: str = "bh_rel_sec_uncompiled_dev_secret_default"
+
+
+def _hash_key(key: str) -> str:
+    """Computes SHA-256 hash of license key for secure verification."""
+    return hashlib.sha256(key.strip().encode("utf-8")).hexdigest()
+
+
 def _sign_payload(payload_str: str, secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def save_license_cache(license_key: str, instance_id: str, instance_name: str, secret: str) -> None:
+def save_license_cache(
+    license_key: str,
+    instance_id: str,
+    instance_name: str,
+    secret: Optional[str] = None,
+    online_activated: bool = True,
+) -> None:
     """Caches a verified license signature locally."""
     cache_path = get_license_cache_path()
     try:
+        signing_secret = secret if secret is not None else RELEASE_SIGNING_SECRET
+        now = time.time()
         data = {
+            "key_hash": _hash_key(license_key),
             "license_key": license_key,
             "instance_id": instance_id,
             "instance_name": instance_name,
-            "cached_at": time.time(),
+            "online_activated": online_activated,
+            "cached_at": now,
+            "last_online_validation": now,
         }
         serialized = json.dumps(data, sort_keys=True)
-        signature = _sign_payload(serialized, secret)
+        signature = _sign_payload(serialized, signing_secret)
         record = {
             "data": data,
             "signature": signature,
@@ -178,7 +212,7 @@ def save_license_cache(license_key: str, instance_id: str, instance_name: str, s
 def load_valid_license_cache(
     license_key: str,
     instance_name: str,
-    secret: str,
+    secret: Optional[str] = None,
     max_age_seconds: float = OFFLINE_GRACE_PERIOD_SECONDS,
 ) -> Optional[dict[str, Any]]:
     """Loads and cryptographically validates the local cache within max_age_seconds."""
@@ -193,15 +227,31 @@ def load_valid_license_cache(
         if not data or not expected_sig:
             return None
 
+        signing_secret = secret if secret is not None else RELEASE_SIGNING_SECRET
         serialized = json.dumps(data, sort_keys=True)
-        computed_sig = _sign_payload(serialized, secret)
+        computed_sig = _sign_payload(serialized, signing_secret)
         if not hmac.compare_digest(computed_sig, expected_sig):
             logger.warning("Tampered license cache detected on %s", cache_path)
             return None
 
-        if data.get("license_key") != license_key:
+        # Trust only if created after a successful online activation
+        if not data.get("online_activated"):
+            logger.warning("License cache rejected: not marked as online_activated on %s", cache_path)
             return None
+
+        # Verify key hash
+        expected_hash = _hash_key(license_key)
+        cached_hash = data.get("key_hash")
+        if cached_hash:
+            if cached_hash != expected_hash:
+                return None
+        elif data.get("license_key") != license_key:
+            return None
+
         if data.get("instance_name") != instance_name:
+            return None
+
+        if not data.get("instance_id"):
             return None
 
         cached_at = float(data.get("cached_at", 0))
@@ -253,7 +303,7 @@ def _verify_license_metadata(data: dict[str, Any]) -> None:
     if expected_variant_id is not None and resp_variant_id is not None:
         if int(resp_variant_id) != int(expected_variant_id):
             raise LicenseValidationError(
-                f"License key variant ID {resp_variant_id} does not match expected variant ID {expected_variant_id}."
+                "This key is for a different edition. Download the correct build from your Lemon Squeezy orders."
             )
 
     lic_obj = data.get("license_key") or {}
@@ -271,17 +321,19 @@ def activate_or_validate_license(
     client: Optional[httpx.Client] = None,
 ) -> dict[str, Any]:
     """Activates or validates license key against Lemon Squeezy API."""
-    instance_name, machine_secret = get_machine_fingerprint()
+    instance_name, _ = get_machine_fingerprint()
     masked_key = mask_license_key(license_key)
 
-    # 1. Check local cache
-    cached = load_valid_license_cache(license_key, instance_name, machine_secret)
+    # 1. Check local cache (signed with per-release baked-in secret)
+    cached = load_valid_license_cache(license_key, instance_name, max_age_seconds=float("inf"))
     if cached:
         cached_at = float(cached.get("cached_at", 0))
-        age = time.time() - cached_at
-        # If cache is fresh (< 24 hours), avoid unnecessary API calls
-        if age < ONLINE_REVALIDATE_INTERVAL_SECONDS:
-            logger.info("Using cached license validation (last validated %d hours ago) for %s", int(age // 3600), masked_key)
+        total_age = time.time() - cached_at
+        last_online = float(cached.get("last_online_validation") or cached_at)
+        age_since_online = time.time() - last_online
+        # If cache was validated online within the last 24 hours and total age is within 72h grace
+        if age_since_online < ONLINE_REVALIDATE_INTERVAL_SECONDS and total_age <= OFFLINE_GRACE_PERIOD_SECONDS:
+            logger.info("Using cached license validation (last validated %d hours ago) for %s", int(age_since_online // 3600), masked_key)
             return {
                 "status": "valid_cached",
                 "license_key": license_key,
@@ -306,7 +358,7 @@ def activate_or_validate_license(
                     val_data = resp.json()
                     if val_data.get("valid") is True:
                         _verify_license_metadata(val_data)
-                        save_license_cache(license_key, instance_id, instance_name, machine_secret)
+                        save_license_cache(license_key, instance_id, instance_name, online_activated=True)
                         return {
                             "status": "valid",
                             "license_key": license_key,
@@ -314,23 +366,36 @@ def activate_or_validate_license(
                             "license_details": val_data.get("license_key"),
                         }
                     else:
+                        clear_license_cache()
                         error_msg = val_data.get("error") or "License key validation failed"
                         if "limit" in str(error_msg).lower():
+                            try:
+                                from blockhost_backend.edition import EDITION
+                            except ImportError:
+                                EDITION = "reseller"
+                            max_servers = 3 if EDITION == "personal" else 5
                             raise LicenseValidationError(
-                                "Activation limit reached (maximum 3 servers). "
+                                f"Activation limit reached (maximum {max_servers} servers). "
                                 "Please deactivate an old server using 'python -m blockhost_backend.services.license_guard deactivate' "
                                 "or contact support at support@blockhost.io."
                             )
                         raise LicenseValidationError(f"Lemon Squeezy License Validation Failed: {error_msg}")
             except (httpx.ConnectError, httpx.TimeoutException) as net_err:
                 if cached:
-                    logger.warning("Lemon Squeezy API unreachable (%s); using 72-hour offline grace cache for %s", net_err, masked_key)
-                    return {
-                        "status": "offline_grace",
-                        "license_key": license_key,
-                        "instance_id": instance_id,
-                        "offline_cache": cached,
-                    }
+                    total_age = time.time() - float(cached.get("cached_at", 0))
+                    if total_age <= OFFLINE_GRACE_PERIOD_SECONDS:
+                        logger.warning("Lemon Squeezy API unreachable (%s); using 72-hour offline grace cache for %s", net_err, masked_key)
+                        return {
+                            "status": "offline_grace",
+                            "license_key": license_key,
+                            "instance_id": instance_id,
+                            "offline_cache": cached,
+                        }
+                    else:
+                        raise LicenseValidationError(
+                            f"Offline grace period (72 hours) expired and cannot reach Lemon Squeezy API ({net_err}). "
+                            "An internet connection is required to re-validate license."
+                        ) from net_err
 
         # 3. Otherwise, activate new server instance
         try:
@@ -343,7 +408,7 @@ def activate_or_validate_license(
             if resp.status_code == 200 and data.get("activated") is True:
                 _verify_license_metadata(data)
                 new_instance_id = str((data.get("instance") or {}).get("id") or "")
-                save_license_cache(license_key, new_instance_id, instance_name, machine_secret)
+                save_license_cache(license_key, new_instance_id, instance_name, online_activated=True)
                 return {
                     "status": "activated",
                     "license_key": license_key,
@@ -356,8 +421,13 @@ def activate_or_validate_license(
             logger.error("Lemon Squeezy activation rejected for %s: %s", masked_key, error_msg)
 
             if "limit" in error_msg.lower():
+                try:
+                    from blockhost_backend.edition import EDITION
+                except ImportError:
+                    EDITION = "reseller"
+                max_servers = 3 if EDITION == "personal" else 5
                 raise LicenseValidationError(
-                    "Activation limit reached (maximum 3 servers). "
+                    f"Activation limit reached (maximum {max_servers} servers). "
                     "Please deactivate an old server using 'python -m blockhost_backend.services.license_guard deactivate' "
                     "or contact support at support@blockhost.io."
                 )
@@ -366,13 +436,19 @@ def activate_or_validate_license(
 
         except (httpx.ConnectError, httpx.TimeoutException) as net_err:
             if cached:
-                logger.warning("Network offline during activation (%s); falling back to offline grace cache for %s", net_err, masked_key)
-                return {
-                    "status": "offline_grace",
-                    "license_key": license_key,
-                    "instance_id": cached.get("instance_id", ""),
-                    "offline_cache": cached,
-                }
+                total_age = time.time() - float(cached.get("cached_at", 0))
+                if total_age <= OFFLINE_GRACE_PERIOD_SECONDS:
+                    logger.warning("Network offline during activation (%s); falling back to offline grace cache for %s", net_err, masked_key)
+                    return {
+                        "status": "offline_grace",
+                        "license_key": license_key,
+                        "instance_id": cached.get("instance_id", ""),
+                        "offline_cache": cached,
+                    }
+                else:
+                    raise LicenseValidationError(
+                        f"Offline grace period (72 hours) expired and cannot reach Lemon Squeezy API ({net_err})."
+                    ) from net_err
             raise LicenseValidationError(
                 f"Could not connect to Lemon Squeezy License API ({net_err}) and no offline grace cache exists. "
                 "An internet connection is required for initial activation."
@@ -394,9 +470,9 @@ def deactivate_license(
     inst_id = instance_id
 
     # If instance_id was not explicitly supplied, read from cache
-    instance_name, machine_secret = get_machine_fingerprint()
+    instance_name, _ = get_machine_fingerprint()
     if not inst_id:
-        cached = load_valid_license_cache(key, instance_name, machine_secret)
+        cached = load_valid_license_cache(key, instance_name)
         if cached:
             inst_id = cached.get("instance_id")
             if not key:
@@ -518,9 +594,9 @@ def main() -> None:
             sys.exit(1)
     else:
         # Status command or default
-        instance_name, machine_secret = get_machine_fingerprint()
+        instance_name, _ = get_machine_fingerprint()
         key = os.getenv("BLOCKHOST_LICENSE_KEY") or ""
-        cached = load_valid_license_cache(key, instance_name, machine_secret) if key else None
+        cached = load_valid_license_cache(key, instance_name) if key else None
         print("=================================================================")
         print(" 🔑 BlockHost Pro License Status")
         print("=================================================================")

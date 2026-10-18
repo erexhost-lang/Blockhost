@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from blockhost_backend.api.deps import get_admin_user, api_rate_limit
@@ -461,6 +461,15 @@ def provision_node_token(
     else:
         node_type = NodeType.SHARED_POOL
 
+    from blockhost_backend.edition import EDITION, MAX_NODES
+    if MAX_NODES is not None:
+        count = db.scalar(select(func.count(Node.id))) or 0
+        if count >= MAX_NODES:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Personal Edition is capped at {MAX_NODES} nodes. Upgrade to Reseller Edition for unlimited nodes.",
+            )
+
     node_name = payload.node_name or f"node-{secrets.token_hex(4)}"
     existing = db.execute(select(Node).where(Node.name == node_name)).scalars().first()
     if existing:
@@ -582,6 +591,15 @@ def register_node(
     existing = db.execute(select(Node).where(Node.name == node_name)).scalars().first()
     if existing:
         raise HTTPException(status_code=409, detail="Node name already exists")
+
+    from blockhost_backend.edition import EDITION, MAX_NODES
+    if MAX_NODES is not None:
+        count = db.scalar(select(func.count(Node.id))) or 0
+        if count >= MAX_NODES:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Personal Edition is capped at {MAX_NODES} nodes. Upgrade to Reseller Edition for unlimited nodes.",
+            )
 
     plain_token = generate_agent_token()
     node = Node(
@@ -855,6 +873,9 @@ def migrate_user(
     4. Verifies HTTP health on target_node, then cleans up containers on source_node.
     """
     _verify_admin_or_internal(request, db)
+    from blockhost_backend.edition import EDITION
+    if EDITION == "personal":
+        raise HTTPException(status_code=403, detail="Inter-node user migration is a Reseller Edition feature.")
     from blockhost_backend.services.node_migrator import migrate_user_between_nodes
     try:
         return migrate_user_between_nodes(

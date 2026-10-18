@@ -153,11 +153,22 @@ def _auto_sleeper_cycle() -> None:
             agent_url = f"http://{dep.node.ip_address}:{dep.node.agent_port}/agent/deployments/{did}/network-rx"
 
             # Metered usage (compute GB-hr + bandwidth GB delta) for every plan tier.
-            from blockhost_backend.services.platform_billing import (
-                enforce_spend_limits,
-                get_entitlements,
-                meter_deployment,
-            )
+            from blockhost_backend.edition import EDITION
+            if EDITION == "personal":
+                meter_deployment = lambda *a, **kw: None
+                enforce_spend_limits = lambda *a, **kw: None
+                get_entitlements = lambda *a, **kw: {"auto_sleep_minutes": None}
+            else:
+                try:
+                    from blockhost_backend.services.platform_billing import (
+                        enforce_spend_limits,
+                        get_entitlements,
+                        meter_deployment,
+                    )
+                except ImportError:
+                    meter_deployment = lambda *a, **kw: None
+                    enforce_spend_limits = lambda *a, **kw: None
+                    get_entitlements = lambda *a, **kw: {"auto_sleep_minutes": None}
 
             try:
                 with httpx.Client(timeout=5.0) as client:
@@ -223,25 +234,30 @@ def _auto_sleeper_cycle() -> None:
                 logger.warning("[auto-sleeper] Failed to check/sleep deployment %s: %s", did, e)
                 db.rollback()
 
-        # 5. Check if any node became very empty (<10% active RAM) to trigger consolidation
-        from blockhost_backend.database.schema import Node, NodeState
-        from blockhost_backend.services.node_rebalancer import _node_active_ram_ratio, _rebalance_cycle
-        
-        online_nodes = db.execute(select(Node).where(Node.status == NodeState.online)).scalars().all()
-        needs_rebalance = False
-        for node in online_nodes:
-            ratio = _node_active_ram_ratio(node, db)
-            if 0 < ratio < 0.10:
-                logger.info("[auto-sleeper] Node %s active RAM ratio is %.1f%% — triggering rebalancer for consolidation", node.name, ratio * 100)
-                needs_rebalance = True
-                break
-                
-        if needs_rebalance:
+        # 5. Check if any node became very empty (<10% active RAM) to trigger consolidation (Reseller only)
+        from blockhost_backend.edition import EDITION
+        if EDITION == "reseller":
             try:
-                # Trigger it in a new thread so we don't block the sleeper loop
-                threading.Thread(target=_rebalance_cycle, name="auto-triggered-rebalance").start()
-            except Exception as e:
-                logger.error("[auto-sleeper] Failed to trigger rebalance cycle: %s", e)
+                from blockhost_backend.database.schema import Node, NodeState
+                from blockhost_backend.services.node_rebalancer import _node_active_ram_ratio, _rebalance_cycle
+                
+                online_nodes = db.execute(select(Node).where(Node.status == NodeState.online)).scalars().all()
+                needs_rebalance = False
+                for node in online_nodes:
+                    ratio = _node_active_ram_ratio(node, db)
+                    if 0 < ratio < 0.10:
+                        logger.info("[auto-sleeper] Node %s active RAM ratio is %.1f%% — triggering rebalancer for consolidation", node.name, ratio * 100)
+                        needs_rebalance = True
+                        break
+                        
+                if needs_rebalance:
+                    try:
+                        # Trigger it in a new thread so we don't block the sleeper loop
+                        threading.Thread(target=_rebalance_cycle, name="auto-triggered-rebalance").start()
+                    except Exception as e:
+                        logger.error("[auto-sleeper] Failed to trigger rebalance cycle: %s", e)
+            except ImportError:
+                pass
 
 
 def _auto_sleeper_loop() -> None:

@@ -23,7 +23,10 @@ from blockhost_backend.database.schema import (
 )
 import httpx
 from blockhost_backend.config.config_manager import get_settings
-from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
+try:
+    from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
+except ImportError:
+    from blockhost_backend.services.plan_limits import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.api.deployments import resolve_deployment_target
 from blockhost_backend.services.provisioning import provision_resource
@@ -271,15 +274,16 @@ def delete_database(
     # 3. Cancel any billing subscriptions
     try:
         from blockhost_backend.database.schema import BillingSubscription
-        subs = db.execute(
-            select(BillingSubscription).where(
-                # Must match the webhook vocabulary: BillingResourceType.database_instance
-                BillingSubscription.resource_type == "database_instance",
-                BillingSubscription.resource_id == db_instance.id,
-            )
-        ).scalars().all()
-        for sub in subs:
-            sub.status = BillingSubscriptionStatus.cancelled
+        if BillingSubscription is not None:
+            subs = db.execute(
+                select(BillingSubscription).where(
+                    # Must match the webhook vocabulary: BillingResourceType.database_instance
+                    BillingSubscription.resource_type == "database_instance",
+                    BillingSubscription.resource_id == db_instance.id,
+                )
+            ).scalars().all()
+            for sub in subs:
+                sub.status = BillingSubscriptionStatus.cancelled
     except Exception as e:
         logger.warning("Failed to cancel billing for database %s: %s", db_instance.id, e)
 

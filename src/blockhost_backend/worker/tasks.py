@@ -8,7 +8,6 @@ from blockhost_backend.orchestrator.database_backup_scheduler import dispatch_da
 from blockhost_backend.services.auto_sleeper import _auto_sleeper_cycle
 from blockhost_backend.database.db import SessionLocal
 from blockhost_backend.services.node_capacity import mark_stale_nodes_offline
-from blockhost_backend.services.node_rebalancer import _rebalance_cycle
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +47,10 @@ def run_auto_sleeper():
 def run_node_rebalancer():
     logger.info("Running node rebalancer task")
     try:
+        from blockhost_backend.services.node_rebalancer import _rebalance_cycle
         _rebalance_cycle()
+    except ImportError:
+        pass
     except Exception as e:
         logger.exception(f"Node rebalancer task failed: {e}")
 

@@ -59,7 +59,7 @@ class Settings(BaseSettings):
     backup_storage_dir: str = "backups"
     backup_temp_dir: str = "backups/tmp"
     # Uploaded PaaS app source bundles (.tar.gz), one file per deployment id.
-    source_uploads_dir: str = "source_uploads"
+    source_uploads_dir: str = "data/source_uploads"
     backup_retention_count: int = 7
     backup_save_hold_seconds: float = 2.0
     backup_worker_threads: int = max(2, min((os.cpu_count() or 4) // 2, 4))

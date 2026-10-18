@@ -158,6 +158,8 @@ def auto_wakeup_offline_node(db: Session) -> bool:
         offline_node.status_updated_at = utcnow()
         db.commit()
         return True
+    except ImportError:
+        return False
     except Exception as e:
         logger.error("Failed to wake up offline node %s: %s", offline_node.name, e)
         return False

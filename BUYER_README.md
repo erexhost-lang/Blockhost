@@ -1,14 +1,18 @@
-# 🚀 BlockHost Pro — Self-Hosted Commercial Kit
-### Dead-Simple 60-Second Setup Guide (Linux, macOS, Windows)
+# 🚀 BlockHost — Self-Hosted Commercial Kit
+### Quickstart & Operator Guide (Personal & Reseller Editions)
 
-Welcome to **BlockHost Pro**! This package contains the commercial, production-ready self-hosted orchestration engine and API gateway with proprietary binary optimizations and automated Lemon Squeezy license verification.
+Welcome to **BlockHost**! BlockHost is a high-performance, self-hosted container and application orchestration platform offering a modern Vercel-like developer experience paired with full control over your infrastructure.
+
+BlockHost is sold on Lemon Squeezy as **one product with two purchase variants**:
+- **Personal Edition ($29, Perpetual License):** Single owner platform for running your own apps, production side-projects, databases, and direct client websites on up to 3 worker nodes.
+- **Reseller Edition ($499+, Perpetual License):** Commercial hosting platform for operating a multi-tenant hosting business with customer signups, billing lifecycle (Stripe, Razorpay, Paddle), prepaid credit ledger, cloud VPS auto-provisioning, and unlimited worker nodes.
 
 ---
 
 ## ⚡ Prerequisites
 
 All you need is **Docker** and **Docker Compose**:
-- **Linux (Ubuntu/Debian/CentOS):** Docker Engine 24+ & Docker Compose v2 (`docker --version` and `docker compose version`)
+- **Linux (Ubuntu 22.04/24.04, Debian 12, CentOS):** Docker Engine 24+ & Docker Compose v2 (`docker --version` and `docker compose version`)
 - **macOS:** [Docker Desktop for Mac](https://www.docker.com/products/docker-desktop/) (Apple Silicon or Intel)
 - **Windows:** [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/) with WSL2 enabled
 
@@ -18,9 +22,14 @@ All you need is **Docker** and **Docker Compose**:
 
 ### Option A: Linux VPS or macOS (Terminal)
 
-1. **Extract your download archive:**
+1. **Extract your edition download archive:**
    ```bash
-   unzip blockhost-pro-kit-v1.0.zip
+   # For Personal Edition:
+   unzip blockhost-personal-v1.0.zip
+   cd blockhost-pro-kit
+
+   # For Reseller Edition:
+   unzip blockhost-reseller-v1.0.zip
    cd blockhost-pro-kit
    ```
 
@@ -29,15 +38,15 @@ All you need is **Docker** and **Docker Compose**:
    chmod +x start.sh
    ./start.sh --license-key YOUR_LEMON_SQUEEZY_LICENSE_KEY
    ```
-   *(If you run `./start.sh` without arguments, it will interactively prompt you for your key).*
+   *(If you run `./start.sh` without arguments, it interactively prompts you for your key).*
 
 ---
 
 ### Option B: Windows (PowerShell)
 
-1. **Extract your download zip file** using File Explorer or PowerShell:
+1. **Extract your download zip file:**
    ```powershell
-   Expand-Archive -Path blockhost-pro-kit-v1.0.zip -DestinationPath blockhost-pro-kit
+   Expand-Archive -Path blockhost-personal-v1.0.zip -DestinationPath blockhost-pro-kit
    cd blockhost-pro-kit
    ```
 
@@ -45,45 +54,71 @@ All you need is **Docker** and **Docker Compose**:
    ```powershell
    .\start.ps1 -LicenseKey YOUR_LEMON_SQUEEZY_LICENSE_KEY
    ```
-   *(Or run `.\start.ps1` to be interactively prompted).*
 
 ---
 
-## ⚙️ What the Installer Automates
+## 🔑 Initial Administrator Account & Bootstrap
 
-When `start.sh` or `start.ps1` executes, it automatically:
-1. **Generates Cryptographic Secrets:** Creates a secure `.env` file with random high-entropy passwords for PostgreSQL (`POSTGRES_PASSWORD`), JWT auth (`JWT_SECRET`), and the internal agent communication token (`AGENT_SECRET`).
-2. **Binds Your License:** Configures `BLOCKHOST_LICENSE_KEY` with your Lemon Squeezy activation key.
-3. **Packages Pre-Compiled Binary Core:** Ships pre-compiled native C extensions (`.so`) for maximum speed, security, and IP protection.
-4. **Starts All Services:** Spawns Postgres 16, Redis 7, database migrations, and the FastAPI backend.
+### In Personal Edition:
+Public customer registration is disabled in compiled code for security. Your single administrator/owner account is bootstrapped via `ADMIN_EMAIL` and `ADMIN_PASSWORD` in your `.env` file:
+```bash
+ADMIN_EMAIL=admin@example.com
+ADMIN_PASSWORD=your_secure_password
+```
+When the container boots, the owner account is automatically created if it does not already exist.
+
+### In Reseller Edition:
+The initial platform administrator is also bootstrapped via `ADMIN_EMAIL`. In addition, public customer signups (`/api/auth/register`) and multi-tenant customer workspaces are active.
 
 ---
 
-## 🌐 Accessing Your Platform
+## 🖥️ Worker Node Setup
 
-Once the installer completes:
+BlockHost supports attaching worker nodes (remote VPS or bare metal machines) to run container workloads and databases:
 
-- **API Gateway:** [http://localhost:8000](http://localhost:8000) (or `http://YOUR_SERVER_IP:8000`)
-- **Interactive OpenAPI Docs:** `http://localhost:8000/docs`
+1. In the BlockHost web portal or CLI, generate a worker node token.
+2. On your target worker VPS, run the agent installer:
+   ```bash
+   curl -sSL https://your-control-plane-domain.com/setup-agent-node.sh | bash -s -- --token YOUR_TOKEN
+   ```
+3. **Node Limits:**
+   - **Personal Edition:** Connect up to **3 worker nodes**.
+   - **Reseller Edition:** Connect **unlimited worker nodes** with optional automated Contabo, Hetzner, and AWS auto-provisioning.
+
+---
+
+## 🌐 Accessing Your Platform & CLI Pairing
+
+Once the installer finishes:
+- **API Gateway:** `http://localhost:8000` (or `http://YOUR_SERVER_IP:8000`)
+- **Interactive OpenAPI Documentation:** `http://localhost:8000/docs`
 - **Health Check:** `http://localhost:8000/ping`
 
-### Pair with BlockHost CLI:
+### Pairing with the `bh` CLI:
 ```bash
-bh login http://localhost:8000
+# Install or use the bh CLI binary
+bh login http://YOUR_SERVER_IP:8000
 bh status
+
+# Deploy your first application
+cd my-app
+bh deploy
 ```
 
 ---
 
-## 🛡️ License & Activation Notes
+## 🛡️ License, Editions & Activation Policy
 
-- **One-Time Purchase:** No monthly fees to BlockHost. Get additional licenses or manage orders at: [https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro](https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro)
-- **Activation Limit:** Your commercial license allows up to **3 concurrent active servers** (e.g., Production VPS, Staging, and Local Dev).
-- **Moving Servers:** To decommission or move an activation to a new server, run:
+- **Variant-Bound Verification:** Each Lemon Squeezy license key is cryptographically bound to its specific edition variant (Personal or Reseller). Activating a Personal key on a Reseller build (or vice-versa) displays:
+  > *"This key is for a different edition. Download the correct build from your Lemon Squeezy orders."*
+- **Activation Limits:**
+  - **Personal Edition:** Up to **3 concurrent server installations** (e.g., Production, Staging, Local Dev).
+  - **Reseller Edition:** Up to **5 concurrent server installations** (e.g., Multi-region control planes, Staging, QA, Disaster Recovery).
+- **Moving Servers:** To decommission or move an activation slot to a new server:
   ```bash
   python -m blockhost_backend.services.license_guard deactivate
   ```
-- **72-Hour Offline Resiliency:** Once activated, your server caches a signed validation token and re-validates at most once every 24 hours. Brief internet outages, DNS glitches, or maintenance windows will never interrupt your running server.
-- **Support & Refunds:** Need assistance or want to claim your 14-day money-back guarantee? Contact support with your Lemon Squeezy Order Number at `support@blockhost.io`.
+- **72-Hour Offline Resiliency:** Once activated, a signed HMAC verification token is cached locally. The server checks in at most once every 24 hours and functions offline for up to 72 hours without disruption.
+- **Refunds & Support:** All purchases include a 14-day money-back guarantee. Contact support with your Lemon Squeezy Order Number at `support@blockhost.io`.
 
-Refer to [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) for full licensing terms and [`docs/PRICING_AND_UPDATES.md`](docs/PRICING_AND_UPDATES.md) for update policies.
+Refer to [`LICENSE.md`](LICENSE.md) (`LICENSE-PERSONAL.md` or `LICENSE-RESELLER.md`) for full legal terms.

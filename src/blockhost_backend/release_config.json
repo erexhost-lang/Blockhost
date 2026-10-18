@@ -1,6 +1,8 @@
 {
   "store_id": null,
   "product_id": null,
+  "personal_variant_id": null,
+  "reseller_variant_id": null,
   "variant_id": null,
   "product_name": "BlockHost Pro Kit",
   "version": "1.0.0",

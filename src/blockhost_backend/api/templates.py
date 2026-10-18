@@ -22,7 +22,10 @@ from blockhost_backend.database.schema import (
     DeploymentRevision,
     RevisionTrigger,
 )
-from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
+try:
+    from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
+except ImportError:
+    from blockhost_backend.services.plan_limits import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.provisioning import provision_resource
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.agent_client import dispatch_task

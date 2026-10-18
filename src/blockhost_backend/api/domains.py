@@ -20,7 +20,10 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import AppDeployment, CustomDomain, DeploymentState, DomainStatus, Node, User
 from blockhost_backend.services.ingress import ingress_service
-from blockhost_backend.services.platform_billing import get_entitlements
+try:
+    from blockhost_backend.services.platform_billing import get_entitlements
+except ImportError:
+    from blockhost_backend.services.plan_limits import get_entitlements
 
 logger = logging.getLogger(__name__)
 

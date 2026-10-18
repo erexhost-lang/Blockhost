@@ -12,11 +12,30 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-RELEASE_ZIP="${ROOT_DIR}/dist/blockhost-pro-kit-v1.0.zip"
-VALID_KEY="${1:-DEV_BYPASS_TOKEN}"
+EDITION="personal"
+VALID_KEY="DEV_BYPASS_TOKEN"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --edition)
+            EDITION="$2"
+            shift 2
+            ;;
+        --edition=*)
+            EDITION="${1#*=}"
+            shift 1
+            ;;
+        *)
+            VALID_KEY="$1"
+            shift 1
+            ;;
+    esac
+done
+
+RELEASE_ZIP="${ROOT_DIR}/dist/blockhost-${EDITION}-v1.0.zip"
 
 echo "================================================================="
-echo " 🧪 BlockHost Pro — Buyer Experience End-to-End Smoke Test"
+echo " 🧪 BlockHost — Buyer Experience Smoke Test (${EDITION^^} EDITION)"
 echo " Release ZIP : ${RELEASE_ZIP}"
 echo " Test Target : Proving DEV_BYPASS_TOKEN is strictly REJECTED"
 if [ "${VALID_KEY}" != "DEV_BYPASS_TOKEN" ]; then
@@ -25,8 +44,8 @@ fi
 echo "================================================================="
 
 if [ ! -f "${RELEASE_ZIP}" ]; then
-    echo "Release ZIP not found. Building now..."
-    python3 "${ROOT_DIR}/scripts/build_lemon_release.py"
+    echo "Release ZIP not found. Building now for ${EDITION} edition..."
+    python3 "${ROOT_DIR}/scripts/build_lemon_release.py" --edition "${EDITION}"
 fi
 
 # ------------------------------------------------------------------------------
@@ -34,6 +53,13 @@ fi
 # ------------------------------------------------------------------------------
 echo ""
 echo "▶ Running TEST 1: Proving DEV_BYPASS_TOKEN is REJECTED in release builds..."
+
+# Pre-clean any running containers bound to port 8000
+docker compose -p "blockhost-pro-kit" down -v --remove-orphans 2>/dev/null || true
+docker compose -p "bh-personal" down -v --remove-orphans 2>/dev/null || true
+docker compose -p "bh-reseller" down -v --remove-orphans 2>/dev/null || true
+docker ps -a --filter "publish=8000" -q | xargs -r docker rm -f 2>/dev/null || true
+
 INVALID_DIR=$(mktemp -d /tmp/bh_invalid_test_XXXXXX)
 TEST1_PROJECT="bh_inv_${RANDOM}_$$"
 export COMPOSE_PROJECT_NAME="${TEST1_PROJECT}"

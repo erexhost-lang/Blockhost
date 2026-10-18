@@ -10,6 +10,7 @@
 
 services:
   postgres:
+    platform: linux/amd64
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
@@ -27,6 +28,7 @@ services:
       retries: 10
 
   redis:
+    platform: linux/amd64
     image: redis:7-alpine
     restart: unless-stopped
     command: redis-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru
@@ -73,7 +75,11 @@ services:
       WORKER_AGENT_TOKEN: ${AGENT_SECRET:-${WORKER_AGENT_TOKEN:-bh_agent_token_32_characters_random}}
       AGENT_SECRET: ${AGENT_SECRET:-${WORKER_AGENT_TOKEN:-bh_agent_token_32_characters_random}}
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-${AGENT_SECRET:-bh_internal_token_32_characters_rnd}}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       BLOCKHOST_LICENSE_KEY: ${BLOCKHOST_LICENSE_KEY}
+      LEMON_SQUEEZY_API_URL: ${LEMON_SQUEEZY_API_URL:-https://api.lemonsqueezy.com/v1/licenses}
+      SOURCE_UPLOADS_DIR: data/source_uploads
       PORT: "8000"
     volumes:
       - blockhost_data:/app/data
@@ -87,11 +93,40 @@ services:
         condition: service_completed_successfully
     networks:
       - pro-net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/ping || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  worker:
+    platform: linux/amd64
+    image: blockhost-pro:latest
+    restart: unless-stopped
+    command: ["python3", "-m", "blockhost_backend.worker.entrypoint"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-blockhost}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blockhost}
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET:-${JWT_SECRET_KEY:-bh_jwt_secret_32_characters_random_key}}
+      JWT_SECRET: ${JWT_SECRET:-${JWT_SECRET_KEY:-bh_jwt_secret_32_characters_random_key}}
+      WORKER_AGENT_TOKEN: ${AGENT_SECRET:-${WORKER_AGENT_TOKEN:-bh_agent_token_32_characters_random}}
+      AGENT_SECRET: ${AGENT_SECRET:-${WORKER_AGENT_TOKEN:-bh_agent_token_32_characters_random}}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-${AGENT_SECRET:-bh_internal_token_32_characters_rnd}}
+      SOURCE_UPLOADS_DIR: data/source_uploads
+    volumes:
+      - blockhost_data:/app/data
+      - blockhost_license:/etc/blockhost
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - pro-net
 
 networks:
   pro-net:

@@ -7,7 +7,6 @@ import signal
 import threading
 
 from blockhost_backend.config.config_manager import get_settings
-from blockhost_backend.services.billing import start_subscription_expiration_worker_once
 from blockhost_backend.services.system_health import start_disk_health_monitor_once
 from blockhost_backend.orchestrator.backup import start_backup_scheduler_once
 
@@ -33,19 +32,26 @@ def start_background_workers() -> None:
         _started = True
 
     from blockhost_backend.api.nodes import start_node_watchdog_once
-    from blockhost_backend.services.node_rebalancer import start_node_rebalancer_once
     from blockhost_backend.services.auto_sleeper import start_auto_sleeper_once
-    from blockhost_backend.services.platform_billing import start_usage_billing_once
     from blockhost_backend.orchestrator.database_backup_scheduler import start_database_backup_scheduler_once
+    from blockhost_backend.edition import EDITION
 
-    start_subscription_expiration_worker_once()
     start_disk_health_monitor_once()
     start_node_watchdog_once()
     start_backup_scheduler_once()
     start_database_backup_scheduler_once()
-    start_node_rebalancer_once()
     start_auto_sleeper_once()
-    start_usage_billing_once()
+
+    if EDITION == "reseller":
+        try:
+            from blockhost_backend.services.billing import start_subscription_expiration_worker_once
+            from blockhost_backend.services.node_rebalancer import start_node_rebalancer_once
+            from blockhost_backend.services.platform_billing import start_usage_billing_once
+            start_subscription_expiration_worker_once()
+            start_node_rebalancer_once()
+            start_usage_billing_once()
+        except ImportError:
+            pass
     logger.info("Background workers started")
 
 

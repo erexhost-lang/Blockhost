@@ -11,7 +11,6 @@ from blockhost_backend.api import jwks as jwks_routes
 from blockhost_backend.api import admin as admin_routes
 from blockhost_backend.api import auth as auth_routes
 from blockhost_backend.api import backups as backup_routes
-from blockhost_backend.api import billing as billing_routes
 from blockhost_backend.api import files as files_routes
 from blockhost_backend.api import legal as legal_routes
 from blockhost_backend.api import nodes as nodes_routes
@@ -20,7 +19,6 @@ from blockhost_backend.api import servers as server_routes
 from blockhost_backend.api import servers_commands as server_commands_routes
 from blockhost_backend.api import servers_bans as server_bans_routes
 from blockhost_backend.api import servers_collaborators as server_collaborators_routes
-from blockhost_backend.api import servers_migration as server_migration_routes
 from blockhost_backend.api import versions as versions_routes
 from blockhost_backend.api.software import router as software_router
 from blockhost_backend.config.config_manager import get_cors_origins, get_settings
@@ -110,11 +108,8 @@ def create_app() -> FastAPI:
     app.include_router(server_commands_routes.router)
     app.include_router(server_bans_routes.router)
     app.include_router(server_collaborators_routes.router)
-    app.include_router(server_migration_routes.router)
     app.include_router(versions_routes.router)
     app.include_router(files_routes.router)
-    app.include_router(billing_routes.router)
-    app.include_router(billing_routes.v1_router)
     app.include_router(nodes_routes.router)
     app.include_router(nodes_routes.v1_router)
     app.include_router(legal_routes.router)
@@ -130,9 +125,6 @@ def create_app() -> FastAPI:
     from blockhost_backend.api import projects as projects_routes
     from blockhost_backend.api import volumes as volumes_routes
     from blockhost_backend.api import templates as templates_routes
-    from blockhost_backend.api import platform_billing as platform_billing_routes
-    from blockhost_backend.api import credits as credits_routes
-    from blockhost_backend.api import credits_internal as credits_internal_routes
 
     app.include_router(deployments_routes.router)
     app.include_router(deployments_routes.legacy_router)
@@ -142,14 +134,30 @@ def create_app() -> FastAPI:
     app.include_router(domains_routes.router)
     app.include_router(volumes_routes.router)
     app.include_router(templates_routes.router)
-    app.include_router(platform_billing_routes.router)
-    app.include_router(credits_routes.router)
-    app.include_router(credits_internal_routes.router, prefix="/api")
     app.include_router(internal_routes.router, prefix="/api")
     app.include_router(wake_proxy_routes.router, prefix="/api")
     app.include_router(jwks_routes.router, prefix="/api")
     from blockhost_backend.api import lemon_webhook
     app.include_router(lemon_webhook.router)
+
+    # Reseller-only routers
+    from blockhost_backend.edition import EDITION
+    if EDITION == "reseller":
+        try:
+            from blockhost_backend.api import servers_migration as server_migration_routes
+            from blockhost_backend.api import billing as billing_routes
+            from blockhost_backend.api import platform_billing as platform_billing_routes
+            from blockhost_backend.api import credits as credits_routes
+            from blockhost_backend.api import credits_internal as credits_internal_routes
+
+            app.include_router(server_migration_routes.router)
+            app.include_router(billing_routes.router)
+            app.include_router(billing_routes.v1_router)
+            app.include_router(platform_billing_routes.router)
+            app.include_router(credits_routes.router)
+            app.include_router(credits_internal_routes.router, prefix="/api")
+        except ImportError:
+            pass
 
     return app
 

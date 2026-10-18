@@ -57,39 +57,75 @@ def bootstrap_database() -> None:
         raise RuntimeError("Production requires PostgreSQL. Run: alembic upgrade head")
 
 def _bootstrap_admin_from_env(db) -> None:
-    """Promote ADMIN_EMAIL to is_admin at startup (idempotent; skips when any admin exists)."""
+    """Bootstrap owner/admin from ADMIN_EMAIL at startup (idempotent; skips when any admin exists)."""
     import logging as _logging
     import os as _os
 
     email = (_os.environ.get("ADMIN_EMAIL") or "").strip().lower()
     if not email:
         return
-    from sqlalchemy import func, select, update as _update
+    from sqlalchemy import func, select
 
-    from blockhost_backend.database.schema import User
+    from blockhost_backend.database.schema import PlanTier, User, utcnow
+    from blockhost_backend.api.auth import hash_password
 
     admin_count = db.scalar(select(func.count(User.id)).where(User.is_admin == True))  # noqa: E712
     if admin_count:
         return
-    result = db.execute(_update(User).where(func.lower(User.email) == email).values(is_admin=True))
-    db.commit()
-    if result.rowcount:
-        _logging.getLogger(__name__).info("Promoted %s to admin via ADMIN_EMAIL", email)
+
+    user = db.scalar(select(User).where(func.lower(User.email) == email))
+    if user:
+        user.is_admin = True
+        user.plan_tier = PlanTier.PRO_VPS
+        user.email_verified_at = user.email_verified_at or utcnow()
+        db.commit()
+        _logging.getLogger(__name__).info("Promoted existing user %s to admin via ADMIN_EMAIL", email)
+    else:
+        import secrets as _secrets
+        import uuid as _uuid
+        raw_pass = (_os.environ.get("ADMIN_PASSWORD") or "").strip()
+        if not raw_pass:
+            raw_pass = "Admin@BlockHost2026!"
+        pw_hash = hash_password(raw_pass)
+        now = utcnow()
+        new_admin = User(
+            id=_uuid.uuid4(),
+            email=email,
+            nickname=email.split("@")[0],
+            auth_hash=pw_hash,
+            referrer_code=_secrets.token_hex(4).upper(),
+            blockcoin_balance=0,
+            auth_provider="email",
+            plan_tier=PlanTier.PRO_VPS,
+            is_admin=True,
+            email_verified_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(new_admin)
+        db.commit()
+        _logging.getLogger(__name__).info("Created initial owner account %s via ADMIN_EMAIL", email)
 
 
 def bootstrap_application_data() -> None:
     db = SessionLocal()
     try:
         _bootstrap_admin_from_env(db)
-    except Exception:
-        pass
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Error bootstrapping admin user: %s", exc)
     try:
         with _startup_advisory_lock():
-            seed_default_billing_plans(db)
-            from blockhost_backend.services.platform_billing import seed_platform_plans
-            seed_platform_plans(db)
-            from blockhost_backend.api.credits_internal import seed_model_prices
-            seed_model_prices(db)
+            from blockhost_backend.edition import EDITION
+            if EDITION == "reseller":
+                try:
+                    seed_default_billing_plans(db)
+                    from blockhost_backend.services.platform_billing import seed_platform_plans
+                    seed_platform_plans(db)
+                    from blockhost_backend.api.credits_internal import seed_model_prices
+                    seed_model_prices(db)
+                except ImportError:
+                    pass
             reconciled = reconcile_server_runtime_state(db)
             if reconciled:
                 logger.warning(

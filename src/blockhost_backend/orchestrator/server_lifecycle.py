@@ -77,9 +77,11 @@ class ServerLifecycleOrchestrator:
     ) -> None:
 
         if db is not None:
-            from blockhost_backend.services.billing import ensure_active_subscription_for_start
-
-            ensure_active_subscription_for_start(db=db, server=server)
+            try:
+                from blockhost_backend.services.billing import ensure_active_subscription_for_start
+                ensure_active_subscription_for_start(db=db, server=server)
+            except ImportError:
+                pass
 
         if not server.vm_port:
 

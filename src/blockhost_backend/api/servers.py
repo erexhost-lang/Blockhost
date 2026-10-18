@@ -55,7 +55,12 @@ from blockhost_backend.runtime.bedrock_process import materialize_server_dir, re
 from blockhost_backend.services.api_cache import get_api_cache
 from blockhost_backend.services.system_health import DiskProtectionError, assert_disk_usage_safe
 from blockhost_backend.utils import generate_join_code
-from blockhost_backend.services.billing import BillingError
+try:
+    from blockhost_backend.services.billing import BillingError
+except ImportError:
+    class BillingError(RuntimeError):
+        code: str = "BILLING_ERROR"
+        message: str = "Billing error"
 from blockhost_backend.services.node_capacity import refresh_node_allocated_ram, select_best_node
 from blockhost_backend.services.plan_limits import clamp_max_players
 from blockhost_backend.services.s3_storage import delete_migration_snapshot
@@ -861,39 +866,40 @@ def create_server(
             status_code=503, detail=f"Failed to setup server config: {e}"
         )
 
-    # Free Trial Logic: grant a 7-day cardless trial if there's a free plan
+    # Free Trial Logic: grant a 7-day cardless trial if there's a free plan (Reseller edition only)
     from blockhost_backend.database.schema import BillingPlan, BillingSubscription, BillingSubscriptionStatus
     from datetime import timedelta
     from blockhost_backend.database.schema import utcnow
     
-    free_plan = db.execute(
-        select(BillingPlan).where(BillingPlan.price == 0, BillingPlan.active == True).limit(1)
-    ).scalar_one_or_none()
-    
-    if free_plan:
-        now = utcnow()
-        trial_sub = BillingSubscription(
-            user_id=user.id,
-            server_id=server.id,
-            plan_id=free_plan.id,
-            starts_at=now,
-            expires_at=now + timedelta(days=7),
-            status=BillingSubscriptionStatus.active,
-        )
-        db.add(trial_sub)
-        db.flush()
+    if BillingPlan is not None:
+        free_plan = db.execute(
+            select(BillingPlan).where(BillingPlan.price == 0, BillingPlan.active == True).limit(1)
+        ).scalar_one_or_none()
         
-        # Apply limits to mc_config
-        cfg = dict(server.mc_config or {})
-        cfg["billing_plan_id"] = free_plan.id
-        cfg["resource_limits"] = {
-            "ram_mb": free_plan.ram_mb,
-            "cpu_quota_pct": free_plan.cpu_limit,
-            "storage_mb": free_plan.storage_mb,
-            "player_limit": free_plan.player_limit,
-        }
-        server.mc_config = cfg
-        db.commit()
+        if free_plan:
+            now = utcnow()
+            trial_sub = BillingSubscription(
+                user_id=user.id,
+                server_id=server.id,
+                plan_id=free_plan.id,
+                starts_at=now,
+                expires_at=now + timedelta(days=7),
+                status=BillingSubscriptionStatus.active,
+            )
+            db.add(trial_sub)
+            db.flush()
+            
+            # Apply limits to mc_config
+            cfg = dict(server.mc_config or {})
+            cfg["billing_plan_id"] = free_plan.id
+            cfg["resource_limits"] = {
+                "ram_mb": free_plan.ram_mb,
+                "cpu_quota_pct": free_plan.cpu_limit,
+                "storage_mb": free_plan.storage_mb,
+                "player_limit": free_plan.player_limit,
+            }
+            server.mc_config = cfg
+            db.commit()
 
     if server.node_id:
         refresh_node_allocated_ram(db, server.node_id)
@@ -1141,9 +1147,11 @@ def _provision_remote_server(server: Server, server_dir: Path, db: Session, vers
 def _do_start_server(server: Server, db: Session) -> None:
     settings = get_settings()
     
-    from blockhost_backend.services.billing import ensure_active_subscription_for_start, BillingError
     try:
+        from blockhost_backend.services.billing import ensure_active_subscription_for_start, BillingError
         ensure_active_subscription_for_start(db=db, server=server)
+    except ImportError:
+        pass
     except BillingError as e:
         server.state = ServerState.suspended
         _drop_server_stats_snapshot(str(server.id))

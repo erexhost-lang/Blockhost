@@ -86,6 +86,16 @@ DEFAULT_BILLING_PLANS: tuple[dict[str, object], ...] = (
 
 
 def seed_default_billing_plans(db: Session) -> None:
+    try:
+        from blockhost_backend.edition import EDITION
+        if EDITION == "personal":
+            return
+    except ImportError:
+        pass
+
+    if BillingPlan is None:
+        return
+
     changed = False
     for plan_data in DEFAULT_BILLING_PLANS:
         plan = db.get(BillingPlan, str(plan_data["id"]))
@@ -103,6 +113,16 @@ def seed_default_billing_plans(db: Session) -> None:
 
 
 def active_subscription_for_server(db: Session, server_id: object) -> BillingSubscription | None:
+    try:
+        from blockhost_backend.edition import EDITION
+        if EDITION == "personal":
+            return None
+    except ImportError:
+        pass
+
+    if BillingSubscription is None:
+        return None
+
     now = utcnow()
     settings = get_settings()
     grace_delta = timedelta(days=max(0, settings.subscription_grace_period_days))
@@ -125,8 +145,25 @@ def active_subscription_for_server(db: Session, server_id: object) -> BillingSub
 def get_effective_server_resource_limits(
     *,
     db: Session | None,
-    server: Server,
+    server: Server | None,
 ) -> dict[str, int]:
+    if server is None:
+        return UNPAID_SERVER_LIMITS
+    try:
+        from blockhost_backend.edition import EDITION
+    except ImportError:
+        EDITION = "reseller"
+
+    if EDITION == "personal":
+        cfg = getattr(server, "mc_config", None) or {}
+        res = cfg.get("resource_limits") or {}
+        return {
+            "ram_mb": int(res.get("ram_mb") or 4096),
+            "cpu_quota_pct": int(res.get("cpu_quota_pct") or 200),
+            "storage_mb": int(res.get("storage_mb") or 20480),
+            "player_limit": int(res.get("player_limit") or 50),
+        }
+
     # 100% rely on the per-server billing subscription
     if db is not None:
         subscription = active_subscription_for_server(db, server.id)

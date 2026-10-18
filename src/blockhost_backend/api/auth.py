@@ -65,6 +65,14 @@ def _grant_referral_bonus(db: Session, user: User) -> None:
     """
     if user.referred_by_id is None:
         return
+    try:
+        from blockhost_backend.edition import EDITION
+        if EDITION == "personal":
+            return
+    except ImportError:
+        pass
+    if BlockcoinTransaction is None:
+        return
     already = db.execute(
         select(BlockcoinTransaction.id).where(
             BlockcoinTransaction.user_id == user.id,
@@ -187,6 +195,13 @@ def signup(
     db: Session = Depends(get_db),
     _: None = Depends(auth_rate_limit()),
 ) -> EmailVerificationRequiredResponse:
+    from blockhost_backend.edition import EDITION, REGISTRATION_ENABLED
+    if not REGISTRATION_ENABLED or EDITION == "personal":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled in Personal Edition. Owner account is managed via ADMIN_EMAIL.",
+        )
+
     email = str(payload.email).lower()
     existing = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
     if existing:
