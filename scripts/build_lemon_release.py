@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import sys
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import List, Tuple
@@ -84,6 +85,19 @@ EXCLUDE_EXACT_FILES = {
     "license_cache.json",
     "build_lemon_release.py",
     "smoke_test_buyer_flow.sh",
+    "compile_core.py",
+    "local_stack.sh",
+    "run_local_simulation.sh",
+    "start_dev_stack.sh",
+    "install_user_vps.sh",
+}
+
+PROPRIETARY_MODULE_STEMS = {
+    "deployments",
+    "node_migrator",
+    "billing_lifecycle",
+    "evacuator",
+    "license_guard",
 }
 
 # Secret scanner signatures (constructed dynamically to avoid self-matching)
@@ -109,6 +123,13 @@ FORBIDDEN_FILE_PATTERNS = [
 
 def is_excluded_path(path: Path) -> bool:
     """Checks whether a path belongs to an excluded directory or file."""
+    base_name = path.name.split(".")[0]
+    if base_name in PROPRIETARY_MODULE_STEMS:
+        if path.suffix.lower() == ".so":
+            return False  # Pre-compiled native artifact MUST be shipped
+        if path.suffix.lower() in {".py", ".c", ".pyx"}:
+            return True   # Proprietary source code MUST NEVER be shipped
+
     for part in path.parts:
         if part == "database":
             if "blockhost_backend" in path.parts:
@@ -210,10 +231,23 @@ def build_release_zip(
     print(f" Target Zip  : {output_path}")
     print("=================================================================")
 
+    # 0. Ensure fresh Cython compilation of core proprietary modules
+    py311_bin = ROOT_DIR / ".venv311" / "bin" / "python"
+    python_exec = str(py311_bin) if py311_bin.is_file() else sys.executable
+    print(f" ⚙️ Compiling core proprietary modules into .so using {python_exec}...")
+    subprocess.run(
+        [python_exec, str(ROOT_DIR / "scripts" / "compile_core.py"), "build_ext", "--inplace"],
+        check=True,
+        cwd=ROOT_DIR,
+    )
+    for so_file in (ROOT_DIR / "src").rglob("*.so"):
+        subprocess.run(["strip", "--strip-unneeded", str(so_file)], check=False)
+
     # 1. Collect core root release files
     root_files_whitelist = [
         "Dockerfile.pro-release",
         "docker-compose.pro.yml",
+        ".dockerignore",
         "start.sh",
         "start.ps1",
         "BUYER_README.md",
@@ -254,27 +288,7 @@ def build_release_zip(
                 rel = file_path.relative_to(ROOT_DIR)
                 files_to_pack.append((file_path, f"blockhost-pro-kit/{rel}"))
 
-    # 2. Package BlockHost Studio (if available)
-    if STUDIO_DIR.is_dir():
-        print(f" Integrating BlockHost Studio from {STUDIO_DIR}...")
-        studio_includes = ["frontend", "backend", "docker", "pyproject.toml", "requirements.txt", "alembic.ini", "alembic", "README.md"]
-        for item in studio_includes:
-            item_path = STUDIO_DIR / item
-            if item_path.is_file():
-                if not is_excluded_path(item_path):
-                    files_to_pack.append((item_path, f"blockhost-pro-kit/studio/{item}"))
-            elif item_path.is_dir():
-                for root, dirs, files in os.walk(item_path):
-                    root_path = Path(root)
-                    dirs[:] = [d for d in dirs if not is_excluded_path(root_path / d)]
-                    for file in sorted(files):
-                        file_path = root_path / file
-                        if is_excluded_path(file_path):
-                            continue
-                        rel = file_path.relative_to(STUDIO_DIR)
-                        files_to_pack.append((file_path, f"blockhost-pro-kit/studio/{rel}"))
-
-    # 3. Security Scan & Packing
+    # 2. Security Scan & Packing
     print(f" Scanning {len(files_to_pack)} candidate files for secrets and forbidden paths...")
     with zipfile.ZipFile(output_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipf:
         for file_path, arcname in files_to_pack:

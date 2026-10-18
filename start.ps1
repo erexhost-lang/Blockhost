@@ -96,11 +96,11 @@ Write-Host ""
 Write-Host "╔═══════════════════════════════════════════════════════════════════╗" -ForegroundColor Green
 Write-Host "║                BLOCKHOST PRO SELF-HOSTED IS LIVE                  ║" -ForegroundColor Green
 Write-Host "╠═══════════════════════════════════════════════════════════════════╣" -ForegroundColor Green
-Write-Host "║  Dashboard & API: http://localhost:8000                           ║" -ForegroundColor Green
-Write-Host "║  Health Check   : http://localhost:8000/ping                      ║" -ForegroundColor Green
+Write-Host "║  API Gateway    : http://localhost:8000                           ║" -ForegroundColor Green
 Write-Host "║  OpenAPI Docs   : http://localhost:8000/docs                      ║" -ForegroundColor Green
+Write-Host "║  Health Check   : http://localhost:8000/ping                      ║" -ForegroundColor Green
 Write-Host "║                                                                   ║" -ForegroundColor Green
-Write-Host "║  To connect your terminal CLI:                                    ║" -ForegroundColor Green
+Write-Host "║  Connect with BlockHost CLI:                                      ║" -ForegroundColor Green
 Write-Host "║    bh login http://localhost:8000                                 ║" -ForegroundColor Green
 Write-Host "║                                                                   ║" -ForegroundColor Green
 Write-Host "║  Commercial license verified via Lemon Squeezy.                   ║" -ForegroundColor Green

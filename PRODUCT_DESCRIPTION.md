@@ -17,9 +17,9 @@ Stop paying hundreds of dollars every month to Vercel, Heroku, or AWS for hostin
    - Cold backup evacuator with AES-256 encrypted archives and rsync/SFTP storage box streaming.
    - Contabo & Hetzner automated VPS provisioning and SSH bootstrapper.
 
-2. **BlockHost Studio (Vibe-Coding IDE):**
-   - In-browser AI web sandbox for prompting, building, and publishing apps in 1 click.
-   - Live code editor, preview iframe, and containerized dev environments.
+2. **Interactive Developer Documentation & OpenAPI UI (`/docs`):**
+   - Full Swagger UI for exploring, testing, and invoking every platform endpoint directly in your browser.
+   - Complete OpenAPI schemas for seamless integration into CI/CD pipelines, GitHub Actions, and custom admin tooling.
 
 3. **1-Command Multi-OS Installers:**
    - `start.sh` (Linux VPS, Ubuntu, Debian, CentOS, macOS).

@@ -63,9 +63,9 @@ When `start.sh` or `start.ps1` executes, it automatically:
 
 Once the installer completes:
 
-- **Web API & Dashboard:** [http://localhost:8000](http://localhost:8000) (or `http://YOUR_SERVER_IP:8000`)
-- **Health Check:** `http://localhost:8000/ping`
+- **API Gateway:** [http://localhost:8000](http://localhost:8000) (or `http://YOUR_SERVER_IP:8000`)
 - **Interactive OpenAPI Docs:** `http://localhost:8000/docs`
+- **Health Check:** `http://localhost:8000/ping`
 
 ### Pair with BlockHost CLI:
 ```bash

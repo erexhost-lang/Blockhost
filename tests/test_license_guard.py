@@ -333,5 +333,15 @@ def test_enforce_license_on_startup_missing_key():
 def test_enforce_license_on_startup_dev_bypass():
     with patch("blockhost_backend.services.license_guard.is_test_environment", return_value=True):
         res = enforce_license_on_startup()
-        assert res["status"] == "dev_bypass"
-        assert res["license_key"] == DEV_BYPASS_TOKEN
+        assert res["status"] == "test_bypass"
+        assert res["license_key"] == "pytest_internal_key"
+
+
+def test_dev_bypass_token_rejected_outside_pytest():
+    """Verify that DEV_BYPASS_TOKEN is not accepted as a valid key at runtime outside pytest."""
+    with patch("blockhost_backend.services.license_guard.is_test_environment", return_value=False), \
+         patch.dict(os.environ, {"BLOCKHOST_LICENSE_KEY": "DEV_BYPASS_TOKEN"}), \
+         patch("blockhost_backend.services.license_guard.activate_or_validate_license", side_effect=LicenseValidationError("Invalid license key")):
+        with pytest.raises(LicenseValidationError) as exc_info:
+            enforce_license_on_startup()
+        assert "Invalid license key" in str(exc_info.value)

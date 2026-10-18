@@ -463,28 +463,20 @@ To move a license from an old server, run:
 
 
 def is_test_environment() -> bool:
-    """Detects whether code is executing inside pytest or local developer test suite."""
-    return (
-        "PYTEST_CURRENT_TEST" in os.environ
-        or os.getenv("BLOCKHOST_DEV_BYPASS", "").lower() in ("true", "1", "yes")
-        or os.getenv("ENVIRONMENT") == "test"
-    )
+    """Detects whether code is executing strictly inside a pytest test runner."""
+    return "PYTEST_CURRENT_TEST" in os.environ
 
 
 def enforce_license_on_startup() -> dict[str, Any]:
     """Hooked into FastAPI lifespan startup.
 
-    Enforces commercial license validation unless in local testing environment.
+    Enforces commercial license validation unless executing strictly inside pytest.
     """
-    license_key = (os.getenv("BLOCKHOST_LICENSE_KEY") or "").strip()
-
     if is_test_environment():
-        logger.info("Running in test environment: Lemon Squeezy license check bypassed.")
-        return {"status": "dev_bypass", "license_key": DEV_BYPASS_TOKEN}
+        logger.info("Running under pytest test runner: Lemon Squeezy license check bypassed.")
+        return {"status": "test_bypass", "license_key": "pytest_internal_key"}
 
-    if license_key == DEV_BYPASS_TOKEN:
-        logger.info("DEV_BYPASS_TOKEN recognized in developer mode.")
-        return {"status": "dev_bypass", "license_key": DEV_BYPASS_TOKEN}
+    license_key = (os.getenv("BLOCKHOST_LICENSE_KEY") or "").strip()
 
     if not license_key:
         error_msg = (
