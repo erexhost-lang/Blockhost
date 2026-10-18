@@ -1,24 +1,30 @@
 import type { Metadata } from 'next';
-import { Inter, JetBrains_Mono } from 'next/font/google';
+import { Space_Grotesk, Instrument_Serif, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
-import Cursor from '@/components/Cursor';
 
-const inter = Inter({
+const spaceGrotesk = Space_Grotesk({
   subsets: ['latin'],
-  variable: '--font-inter',
+  variable: '--font-display',
+  display: 'swap',
+});
+
+const instrumentSerif = Instrument_Serif({
+  subsets: ['latin'],
+  weight: '400',
+  variable: '--font-serif',
   display: 'swap',
 });
 
 const jetbrains = JetBrains_Mono({
   subsets: ['latin'],
-  variable: '--font-jetbrains',
+  variable: '--font-mono',
   display: 'swap',
 });
 
 export const metadata: Metadata = {
-  title: 'Blockhost — Deploy anything. Scale everything.',
+  title: 'BLOCKHOST — OFFICE FOR AUTONOMOUS INFRASTRUCTURE',
   description:
-    'The modern cloud platform for full-stack Python, Next.js, and Docker apps. Push your code, and we handle the servers, SSL, and scaling. Zero-config deploys, managed databases, containers that sleep when idle.',
+    'Autonomous AI Cloud PaaS, Managed AI VPS, Studio & CLI. Zero-DevOps deployment, self-healing containers, and bare-metal velocity.',
 };
 
 export default function RootLayout({
@@ -27,9 +33,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`dark ${inter.variable} ${jetbrains.variable}`}>
-      <body className="min-h-screen bg-[#0A0A0A] font-sans text-zinc-100 antialiased">
-        <Cursor />
+    <html
+      lang="en"
+      className={`dark ${spaceGrotesk.variable} ${instrumentSerif.variable} ${jetbrains.variable}`}
+    >
+      <body className="min-h-screen bg-[#060606] text-[#F3F3EF] font-mono antialiased overflow-x-hidden selection:bg-[#E63900] selection:text-[#F3F3EF]">
         {children}
       </body>
     </html>

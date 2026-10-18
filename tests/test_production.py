@@ -46,3 +46,15 @@ def test_production_rejects_wildcard_cors() -> None:
     )
     with pytest.raises(RuntimeError, match="CORS_ORIGINS"):
         validate_production_settings(settings)
+
+
+def test_production_rejects_change_in_production_placeholders() -> None:
+    settings = Settings(
+        production_mode=True,
+        database_url="postgresql+psycopg://u:p@localhost/db",
+        jwt_secret_key="dev-jwt-secret-key-change-in-production",
+        worker_agent_token="dev-agent-token-change-in-production",
+    )
+    with pytest.raises(RuntimeError, match="without default placeholders"):
+        validate_production_settings(settings)
+

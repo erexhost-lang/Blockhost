@@ -106,6 +106,17 @@ def attach_custom_domain(
 ) -> DomainOut:
     """Attach a new custom domain to a deployment in pending_dns status."""
     deployment = _get_deployment_for_user(deployment_id, user, db)
+    settings = get_settings()
+
+    for attr_name in ("apps_base_domain", "public_app_base_domain"):
+        raw_base = getattr(settings, attr_name, "")
+        if isinstance(raw_base, str):
+            base_dom = raw_base.strip().strip(".").lower()
+            if base_dom and (payload.domain == base_dom or payload.domain.endswith(f".{base_dom}")):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cannot register custom domain under platform domain '{base_dom}'",
+                )
 
     # Custom domains are a Pro feature.
     ent = get_entitlements(db, user.id)
@@ -138,11 +149,14 @@ def attach_custom_domain(
     logger.info("Attached domain %s (token=%s) to deployment %s", payload.domain, token, deployment.id)
     
     out = DomainOut.model_validate(domain_rec)
-    settings = get_settings()
     cname_target = getattr(settings, "public_ingress_domain", getattr(settings, "public_ingress_ipv4", "ingress.example.com"))
     txt_target = f"blockhost-verify={token}"
     out.dns_instructions = f"Option 1: Create a CNAME record for {payload.domain} pointing to {cname_target}\nOption 2: Create a TXT record for {payload.domain} containing '{txt_target}'"
     return out
+
+
+add_custom_domain = attach_custom_domain
+
 
 
 @router.get(

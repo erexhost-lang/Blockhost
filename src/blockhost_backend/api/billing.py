@@ -11,6 +11,7 @@ from decimal import Decimal
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -40,6 +41,7 @@ from blockhost_backend.services.agent_client import dispatch_task
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/billing", tags=["billing"])
+v1_router = APIRouter(prefix="/api/v1/billing", tags=["billing-v1"])
 
 _VALID_RESOURCE_TYPES = frozenset({"minecraft_server", "app_deployment", "database_instance", "platform"})
 
@@ -194,13 +196,20 @@ def verify_paddle_signature(signature_header: str, body: bytes, secret: str) -> 
     if not ts or not h1_hashes:
         return False
 
+    try:
+        import time
+        if abs(time.time() - int(ts)) > 300:
+            return False
+    except ValueError:
+        return False
+
     payload = f"{ts}:{body.decode('utf-8')}"
     computed_hash = hmac.new(
         secret.encode("utf-8"),
         payload.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    return computed_hash in h1_hashes
+    return any(hmac.compare_digest(computed_hash, h) for h in h1_hashes)
 
 
 @router.get("/plans", response_model=list[dict])
@@ -342,9 +351,24 @@ async def paddle_webhook(
                         )
                     )
                 else:
-                    plan = db.execute(
-                        select(BillingPlan).where(BillingPlan.active == True).limit(1)
-                    ).scalars().first()
+                    plan = None
+                    target_plan_id = custom_data.get("plan_id")
+                    if target_plan_id:
+                        plan = db.get(BillingPlan, str(target_plan_id))
+
+                    if not plan:
+                        items = data.get("items", [])
+                        price_id = items[0].get("price", {}).get("id") if items and isinstance(items[0], dict) else None
+                        if price_id:
+                            plan = db.execute(
+                                select(BillingPlan).where(BillingPlan.provider_price_id == price_id, BillingPlan.active == True)
+                            ).scalars().first()
+
+                    if not plan:
+                        plan = db.execute(
+                            select(BillingPlan).where(BillingPlan.active == True).order_by(BillingPlan.price.asc()).limit(1)
+                        ).scalars().first()
+
                     if plan:
                         db.add(
                             BillingSubscription(
@@ -420,6 +444,14 @@ async def paddle_webhook(
                 buyer.id,
                 pack,
             )
+            # Top up OpenRouter key limit if user has an OpenRouter key provisioned
+            try:
+                from blockhost_backend.services.openrouter_service import OpenRouterService
+                pack_usd = round(float(credits), 2)
+                OpenRouterService.top_up_user_limit(buyer, pack_usd, db)
+            except Exception as exc:
+                logger.warning("Failed to top up OpenRouter limit for user %s: %s", buyer.id, exc)
+
             db.commit()
             return {"status": "ok"}
 
@@ -508,7 +540,11 @@ async def paddle_webhook(
                 currency = data.get("currency_code", "USD")
                 totals = data.get("details", {}).get("totals", {})
                 grand_total = totals.get("grand_total", "0")
-                amount = Decimal(grand_total) / Decimal(100)
+                # Paddle Billing (v2) returns amounts as decimal strings in
+                # major units, e.g. "12.00" — already dollars. Do NOT divide
+                # by 100; that convention is for integer minor-unit APIs and
+                # corrupts revenue tracking 100x (audit C-8).
+                amount = Decimal(grand_total)
             except Exception:
                 currency = "USD"
                 amount = Decimal("0")
@@ -628,3 +664,37 @@ async def generate_paddle_checkout_legacy(
         url=f"/api/billing/paddle/checkout/minecraft_server/{server_id}?plan_id={plan_id}",
         status_code=307,
     )
+
+
+class ReactivateRequest(BaseModel):
+    user_id: uuid.UUID | None = None
+    plan_tier: str | None = None
+    requested_ram_mb: int = 512
+
+
+@router.post("/reactivate")
+@v1_router.post("/reactivate")
+def reactivate_subscription(
+    payload: ReactivateRequest = ReactivateRequest(),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Resurrection Flow:
+    When a previously archived user pays for a new plan (Hobby or VPS), automatically
+    assign a target node, call agent.restore_node_archive(user_id), and redeploy their Studio/CLI apps.
+    """
+    from blockhost_backend.orchestrator.billing_lifecycle import BillingLifecycleOrchestrator
+
+    target_user_id = payload.user_id if (current_user.is_admin and payload.user_id) else current_user.id
+    orchestrator = BillingLifecycleOrchestrator()
+    try:
+        return orchestrator.reactivate_user(
+            user_id=target_user_id,
+            db=db,
+            plan_tier=payload.plan_tier,
+            requested_ram_mb=payload.requested_ram_mb,
+        )
+    except Exception as exc:
+        logger.error("Reactivation failed for user %s: %s", target_user_id, exc)
+        raise HTTPException(status_code=400, detail=str(exc))
+

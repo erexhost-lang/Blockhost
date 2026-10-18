@@ -25,6 +25,7 @@ import httpx
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
+from blockhost_backend.api.deployments import resolve_deployment_target
 from blockhost_backend.services.provisioning import provision_resource
 from blockhost_backend.services.agent_client import dispatch_task
 
@@ -137,9 +138,8 @@ def create_database(
                 detail=f"Database limit reached ({settings.max_databases_per_user}). Enable billing or raise MAX_DATABASES_PER_USER.",
             )
 
-    node = select_best_node(db, required_ram_mb=payload.ram_limit_mb)
-    if not node:
-        raise HTTPException(status_code=503, detail="No capacity available")
+    node = resolve_deployment_target(user, payload.ram_limit_mb, db, is_database=True)
+    node.allocated_ram_mb += payload.ram_limit_mb
 
     db_id = uuid.uuid4()
     

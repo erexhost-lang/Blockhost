@@ -3,7 +3,7 @@
 Authenticated with the shared worker token (same trust model as
 /api/internal/servers). Products report token usage; Blockhost prices it
 against model_prices, deducts from the user's credit balance, and writes a
-blockcoin_ledger row. 1 credit = $0.01 USD.
+blockcoin_ledger row. 1 credit = $1.00 USD.
 """
 
 from __future__ import annotations
@@ -35,8 +35,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/internal/credits", tags=["credits-internal"])
 
-# 1 credit = $0.01 USD
-_CREDITS_PER_USD = 100
+# 1 credit = $1.00 USD
+_CREDITS_PER_USD = 1
 
 # Editable defaults, upserted at startup (prices are USD per 1M tokens).
 MODEL_PRICE_SEED: list[dict[str, str]] = [
@@ -115,6 +115,9 @@ def spend_credits(
         window_seconds=60,
     )
 
+    # Row-lock the user FIRST so concurrent spends cannot race on idempotency or balance.
+    db.execute(select(User).where(User.id == body.user_id).with_for_update())
+
     replay = db.get(ProcessedSpendKey, body.idempotency_key)
     if replay is not None:
         return SpendResponse(balance=replay.balance_after, charged_credits=replay.charged_credits)
@@ -147,8 +150,6 @@ def spend_credits(
             user.id, requested, user.blockcoin_balance, body.model, body.idempotency_key,
         )
 
-    # Row-lock the user so concurrent spends cannot overdraw (Postgres; no-op on SQLite).
-    db.execute(select(User).where(User.id == body.user_id).with_for_update())
     user.blockcoin_balance = max(0, user.blockcoin_balance - charged)
 
     db.add(
@@ -175,6 +176,15 @@ def spend_credits(
         )
     )
     db.commit()
+
+    key_hash = getattr(user, "openrouter_key_hash", None)
+    if isinstance(key_hash, str) and key_hash:
+        try:
+            from blockhost_backend.services.openrouter_service import OpenRouterService
+            OpenRouterService.sync_limit_with_balance(user, db)
+        except Exception as exc:
+            logger.warning("Failed to sync OpenRouter limit after spend for user %s: %s", user.id, exc)
+
     return SpendResponse(balance=user.blockcoin_balance, charged_credits=charged)
 
 
@@ -205,11 +215,12 @@ def spend_flat_credits(
         window_seconds=60,
     )
 
+    db.execute(select(User).where(User.id == body.user_id).with_for_update())
+
     replay = db.get(ProcessedSpendKey, body.idempotency_key)
     if replay is not None:
         return SpendResponse(balance=replay.balance_after, charged_credits=replay.charged_credits)
 
-    db.execute(select(User).where(User.id == body.user_id).with_for_update())
     user = db.get(User, body.user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -240,7 +251,68 @@ def spend_flat_credits(
         )
     )
     db.commit()
+
+    key_hash = getattr(user, "openrouter_key_hash", None)
+    if isinstance(key_hash, str) and key_hash:
+        try:
+            from blockhost_backend.services.openrouter_service import OpenRouterService
+            OpenRouterService.sync_limit_with_balance(user, db)
+        except Exception as exc:
+            logger.warning("Failed to sync OpenRouter limit after flat spend for user %s: %s", user.id, exc)
+
     return SpendResponse(balance=user.blockcoin_balance, charged_credits=body.credits)
+
+
+class InternalMeterPromptRequest(BaseModel):
+    user_id: uuid.UUID
+    model: str = "google/gemini-2.5-flash"
+    is_byok: bool = False
+    byok_key: str | None = None
+    idempotency_key: str | None = None
+
+
+@router.post("/meter-prompt")
+def internal_meter_prompt(
+    body: InternalMeterPromptRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+):
+    from blockhost_backend.api.credits import get_model_credit_cost
+
+    user = db.get(User, body.user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    if body.is_byok or body.byok_key:
+        return {
+            "charged_credits": 0,
+            "balance": user.ai_credits_balance,
+            "status": "ok",
+            "mode": "byok",
+        }
+
+    cost = get_model_credit_cost(body.model)
+    if user.ai_credits_balance <= 0 or user.ai_credits_balance < cost:
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "error": "insufficient_ai_credits",
+                "message": "AI credits exhausted. Top up $6 for 500 credits or switch to a local BYOK key in bh.",
+                "ai_credits_balance": user.ai_credits_balance,
+                "required_credits": cost,
+                "topup_pack": "$6 (500 credits)",
+                "topup_url": "/api/credits/checkout/ai_500",
+            },
+        )
+
+    user.ai_credits_balance -= cost
+    db.commit()
+    return {
+        "charged_credits": cost,
+        "balance": user.ai_credits_balance,
+        "status": "ok",
+        "mode": "managed",
+    }
 
 
 @router.get("/balance/{user_id}")
@@ -252,7 +324,13 @@ def get_balance(
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    return {"balance": user.blockcoin_balance}
+    plan_tier_val = user.plan_tier.value if hasattr(user.plan_tier, "value") else str(user.plan_tier)
+    return {
+        "balance": user.blockcoin_balance,
+        "ai_credits_balance": user.ai_credits_balance,
+        "plan_tier": plan_tier_val,
+        "plan": plan_tier_val,
+    }
 
 
 @router.get("/prices")
@@ -271,3 +349,33 @@ def list_prices(
         }
         for p in prices
     ]
+
+
+@router.get("/user-key/{user_id}")
+def get_internal_user_openrouter_key(
+    user_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+) -> dict:
+    """Internal endpoint for Studio/services to retrieve the user's OpenRouter key."""
+    from blockhost_backend.services.openrouter_service import OpenRouterService
+
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return OpenRouterService.get_or_create_user_key(user, db)
+
+
+@router.post("/sync-openrouter/{user_id}")
+def sync_internal_user_openrouter_usage(
+    user_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_internal_token),
+) -> dict:
+    """Internal endpoint to trigger an OpenRouter usage sync for a user."""
+    from blockhost_backend.services.openrouter_service import OpenRouterService
+
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return OpenRouterService.sync_user_usage(user, db)

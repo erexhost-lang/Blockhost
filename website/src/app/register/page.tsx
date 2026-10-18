@@ -3,9 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { ArrowLeft, ArrowRight, Loader2, Lock, Mail, ShieldAlert, User as UserIcon } from 'lucide-react';
 import { apiSignup, apiLogin } from '@/lib/api';
-import { BlockhostMark } from '@/components/Navbar';
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -19,7 +17,7 @@ export default function RegisterPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email || !password) {
-      setError('Please provide email and password.');
+      setError('PROVISIONING FAILED: EMAIL AND PASSWORD REQUIRED.');
       return;
     }
     setLoading(true);
@@ -28,126 +26,144 @@ export default function RegisterPage() {
     try {
       const res = await apiSignup(email, password, nickname || undefined);
       if (res?.status === 'verification_required') {
-        setMessage('Registration successful! Please check your email or log in.');
+        setMessage('PROVISION SUCCESSFUL. PLEASE VERIFY EMAIL OR PROCEED TO LOGIN.');
       }
-      // Try immediate login
       try {
         await apiLogin(email, password);
         router.push('/dashboard');
         return;
       } catch {
-        setMessage('Account created! Please sign in.');
+        setMessage('CREDENTIAL GENERATED. PLEASE AUTHORIZE VIA LOGIN.');
       }
     } catch (err: any) {
-      setError(err?.message || 'Registration failed.');
+      setError(err?.message || 'PROVISIONING REJECTED BY ORCHESTRATOR.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="relative min-h-screen bg-black text-zinc-100 flex flex-col justify-center py-12 sm:px-6 lg:px-8 selection:bg-white/20">
-      <div className="absolute inset-0 hero-grid opacity-30 pointer-events-none" />
-
-      <div className="relative sm:mx-auto sm:w-full sm:max-w-md px-4">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-2 text-xs font-mono text-zinc-400 hover:text-white transition-colors mb-8"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" /> Back to Blockhost
-        </Link>
-
-        <div className="flex items-center gap-3">
-          <BlockhostMark className="h-9 w-9 brightness-125" />
-          <div>
-            <h2 className="text-xl font-semibold tracking-tight text-white">Create your account</h2>
-            <p className="text-xs text-zinc-400 mt-0.5">Start deploying web apps & databases in seconds</p>
-          </div>
+    <div className="relative min-h-screen bg-[#060606] text-[#F3F3EF] flex flex-col justify-between p-6 sm:p-12 font-mono selection:bg-[#E63900] selection:text-[#F3F3EF]">
+      {/* Background Watermark */}
+      <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden select-none opacity-[0.03] text-[#F3F3EF]">
+        <div className="giant-display uppercase whitespace-nowrap -ml-4 leading-[0.8] mt-24">
+          PROVISIONING
         </div>
+      </div>
 
-        <div className="mt-8 rounded-2xl border border-white/10 bg-zinc-950/80 p-6 sm:p-8 backdrop-blur-xl shadow-2xl shadow-black/80">
+      {/* Top Header Eyebrow */}
+      <div className="relative z-10 w-full flex items-center justify-between border-b border-hairline pb-4">
+        <Link href="/" className="hud-micro text-foreground font-bold flex items-center gap-2 hover:text-vermilion transition-colors">
+          <span className="w-1.5 h-1.5 bg-vermilion inline-block" />
+          <span>BLOCKHOST // SYS.PROVISION</span>
+        </Link>
+        <div className="hud-micro text-muted">
+          CLUSTER ENCLAVE: SFO-01 // NO CREDIT CARD REQUIRED
+        </div>
+      </div>
+
+      {/* Center Provisioning Card */}
+      <div className="relative z-10 my-auto mx-auto w-full max-w-md py-10">
+        <div className="border border-hairline bg-[#0A0A0A] p-6 sm:p-8 backdrop-blur-sm">
+          {/* Card Header */}
+          <div className="border-b border-hairline pb-4 mb-6">
+            <div className="hud-micro text-vermilion mb-1">
+              // NEW CLUSTER ENTITY
+            </div>
+            <h1 className="font-display font-bold text-2xl sm:text-3xl uppercase tracking-tight text-foreground">
+              PROVISION NODE
+            </h1>
+            <p className="hud-micro text-muted mt-1 normal-case font-mono text-[11px]">
+              Deploy full-stack Python workloads, Next.js, and dedicated AI VPS instances.
+            </p>
+          </div>
+
+          {/* Feedback Banners */}
           {error && (
-            <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-red-500/20 bg-red-500/10 p-3.5 text-xs text-red-300">
-              <ShieldAlert className="h-4 w-4 shrink-0 text-red-400 mt-0.5" />
-              <span>{error}</span>
+            <div className="mb-6 p-3 border border-vermilion bg-vermilion/10 text-vermilion hud-micro font-bold">
+              [ ERROR ]: {error}
             </div>
           )}
 
           {message && (
-            <div className="mb-5 rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-3.5 text-xs text-emerald-300">
-              <span>{message}</span>
+            <div className="mb-6 p-3 border border-hairline bg-white/5 text-foreground hud-micro font-bold">
+              [ NOTIFICATION ]: {message}
             </div>
           )}
 
+          {/* Form */}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">Nickname / Name</label>
-              <div className="relative">
-                <UserIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
-                <input
-                  type="text"
-                  value={nickname}
-                  onChange={(e) => setNickname(e.target.value)}
-                  placeholder="alex"
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900/60 pl-9 pr-3.5 py-2 text-sm text-white placeholder-zinc-500 transition-colors focus:border-zinc-500 focus:outline-none focus:ring-1 focus:ring-zinc-500"
-                />
-              </div>
+              <label className="block hud-micro text-muted mb-1.5 font-bold">
+                CALLSIGN / OPERATOR NICKNAME
+              </label>
+              <input
+                type="text"
+                value={nickname}
+                onChange={(e) => setNickname(e.target.value)}
+                placeholder="dev-01"
+                className="w-full bg-[#121212] border border-hairline px-3.5 py-2.5 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none transition-colors font-mono"
+              />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">Email address</label>
-              <div className="relative">
-                <Mail className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  required
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900/60 pl-9 pr-3.5 py-2 text-sm text-white placeholder-zinc-500 transition-colors focus:border-zinc-500 focus:outline-none focus:ring-1 focus:ring-zinc-500"
-                />
-              </div>
+              <label className="block hud-micro text-muted mb-1.5 font-bold">
+                OPERATOR EMAIL IDENTIFIER
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="developer@domain.com"
+                required
+                className="w-full bg-[#121212] border border-hairline px-3.5 py-2.5 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none transition-colors font-mono"
+              />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">Password</label>
-              <div className="relative">
-                <Lock className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  required
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900/60 pl-9 pr-3.5 py-2 text-sm text-white placeholder-zinc-500 transition-colors focus:border-zinc-500 focus:outline-none focus:ring-1 focus:ring-zinc-500"
-                />
-              </div>
+              <label className="block hud-micro text-muted mb-1.5 font-bold">
+                MASTER ACCESS KEY (MIN 8 CHARS)
+              </label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••••••"
+                required
+                className="w-full bg-[#121212] border border-hairline px-3.5 py-2.5 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none transition-colors font-mono"
+              />
+            </div>
+
+            <div className="p-3 border border-hairline bg-black/60 hud-micro text-muted text-[10px]">
+              GRANTED AT INITIALIZATION: <span className="text-foreground font-bold">10 FREE COMPUTE CREDITS ($10.00 USD VALUE)</span>.
+              NO CREDIT CARD REQUIRED FOR SANDBOX TIER.
             </div>
 
             <button
               type="submit"
               disabled={loading}
-              className="cta-glow mt-2 flex w-full items-center justify-center gap-2 rounded-lg bg-white py-2.5 text-sm font-medium text-black transition-all hover:bg-zinc-200 disabled:opacity-50"
+              className="w-full btn-brutalist-vermilion py-3 text-xs font-bold disabled:opacity-50 mt-2"
             >
-              {loading ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" /> Creating Account...
-                </>
-              ) : (
-                <>
-                  Create Account <ArrowRight className="h-4 w-4" />
-                </>
-              )}
+              {loading ? '[ INITIALIZING ENCLAVE... ]' : '[ PROVISION DEVELOPER ACCOUNT ]'}
             </button>
           </form>
 
-          <div className="mt-6 text-center text-xs text-zinc-400">
-            Already have an account?{' '}
-            <Link href="/login" className="font-medium text-white hover:underline underline-offset-4">
-              Sign in
+          {/* Switch to Login */}
+          <div className="mt-6 pt-5 border-t border-hairline text-center hud-micro text-muted">
+            ALREADY HOLD AN ACTIVE CREDENTIAL?{' '}
+            <Link href="/login" className="text-foreground hover:text-vermilion font-bold transition-colors">
+              [ AUTHENTICATE ]
             </Link>
           </div>
         </div>
+      </div>
+
+      {/* Bottom Footer Metadata */}
+      <div className="relative z-10 w-full flex flex-col sm:flex-row items-center justify-between border-t border-hairline pt-4 hud-micro text-muted gap-2">
+        <div>PROVISIONING PROTOCOL // STRICT GVISOR ENCLAVE ISOLATION</div>
+        <Link href="/" className="hover:text-foreground transition-colors">
+          [ ← RETURN TO OFFICE DIRECTORY ]
+        </Link>
       </div>
     </div>
   );

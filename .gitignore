@@ -140,10 +140,10 @@ database
 __pycache__
 *.pyc
 
-# Tests
-tests
+# Tests (do not ignore tests folder)
 
-# Development files
+# Development and temporary storage
 scratch.py
 scratch2.py
 scratch3.py
+source_uploads/

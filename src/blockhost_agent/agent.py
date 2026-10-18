@@ -56,8 +56,90 @@ security = HTTPBearer()
 # Configuration
 # ---------------------------------------------------------------------------
 
+import sys
+
+def _parse_cli_flags() -> dict[str, str]:
+    flags = {}
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--token", "-t") and i + 1 < len(args):
+            flags["TOKEN"] = args[i + 1]
+            i += 2
+        elif arg.startswith("--token="):
+            flags["TOKEN"] = arg.split("=", 1)[1]
+            i += 1
+        elif arg in ("--control-plane-url", "-c") and i + 1 < len(args):
+            flags["CONTROL_PLANE_URL"] = args[i + 1]
+            i += 2
+        elif arg.startswith("--control-plane-url="):
+            flags["CONTROL_PLANE_URL"] = arg.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+    return flags
+
+
+def _load_env_file(path: Path) -> dict[str, str]:
+    vals = {}
+    try:
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    vals[k.strip()] = v.strip().strip("'\"")
+    except Exception:
+        pass
+    return vals
+
+
+_CLI_FLAGS = _parse_cli_flags()
+_ENV_FILE_VARS = {}
+for _p in [Path("/etc/blockhost/agent.env"), Path("/etc/blockhost-agent.env")]:
+    _ENV_FILE_VARS.update(_load_env_file(_p))
+
+
+def _get_cfg(key: str, default: str = "") -> str:
+    if key in _CLI_FLAGS:
+        return _CLI_FLAGS[key]
+    if os.environ.get(key):
+        return os.environ[key]
+    if key in _ENV_FILE_VARS:
+        return _ENV_FILE_VARS[key]
+    return default
+
+
+_raw_control_plane = (
+    _get_cfg("CONTROL_PLANE_URL")
+    or _get_cfg("CONTROLLER_URL")
+    or os.environ.get("CONTROLLER_WS_URL", "")
+)
+if _raw_control_plane:
+    if _raw_control_plane.startswith("ws://"):
+        CONTROL_PLANE_URL = "http://" + _raw_control_plane[5:].split("/api/")[0]
+        CONTROLLER_WS_URL = _raw_control_plane
+    elif _raw_control_plane.startswith("wss://"):
+        CONTROL_PLANE_URL = "https://" + _raw_control_plane[6:].split("/api/")[0]
+        CONTROLLER_WS_URL = _raw_control_plane
+    else:
+        CONTROL_PLANE_URL = _raw_control_plane.rstrip("/")
+        ws_scheme = "wss" if CONTROL_PLANE_URL.startswith("https") else "ws"
+        host_part = CONTROL_PLANE_URL.split("://", 1)[-1]
+        CONTROLLER_WS_URL = f"{ws_scheme}://{host_part}/api/nodes/ws"
+else:
+    CONTROL_PLANE_URL = "http://127.0.0.1:8000"
+    CONTROLLER_WS_URL = "ws://127.0.0.1:8000/api/nodes/ws"
+
+REGISTRATION_TOKEN = _get_cfg("TOKEN") or _get_cfg("BH_NODE_TOKEN") or _get_cfg("REGISTRATION_TOKEN")
+NODE_ID = _get_cfg("NODE_ID")
+
+
 def _load_agent_token() -> str:
-    """Per-node token: env first, then the provisioned token file."""
+    """Per-node token: CLI/env first, then the provisioned token file."""
+    if REGISTRATION_TOKEN:
+        return REGISTRATION_TOKEN
     env = os.environ.get("AGENT_TOKEN", "").strip()
     if env and env != "change-me-in-dev":
         return env
@@ -67,17 +149,41 @@ def _load_agent_token() -> str:
             return token_file.read_text(encoding="utf-8").strip()
     except OSError:
         pass
+    try:
+        reg_json = Path("./agent_storage/registered_node.json")
+        if reg_json.is_file():
+            data = json.loads(reg_json.read_text(encoding="utf-8"))
+            if data.get("agent_api_key"):
+                return data["agent_api_key"]
+    except Exception:
+        pass
     return env or "change-me-in-dev"
+
+
+def _save_registered_node(node_id: str, agent_api_key: str, node_name: str | None = None) -> None:
+    try:
+        p = Path("/etc/blockhost")
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "agent_token").write_text(agent_api_key, encoding="utf-8")
+        (p / "node_id").write_text(node_id, encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        s_dir = Path("./agent_storage")
+        s_dir.mkdir(parents=True, exist_ok=True)
+        (s_dir / "registered_node.json").write_text(
+            json.dumps({"node_id": node_id, "agent_api_key": agent_api_key, "node_name": node_name}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
 
 AGENT_TOKEN = _load_agent_token()
 CONTROL_AGENT_TOKEN = os.environ.get("CONTROL_AGENT_TOKEN", AGENT_TOKEN)
-NODE_NAME = os.environ.get("NODE_NAME", "laptop-worker-1")
-NODE_PUBLIC_IP = os.environ.get("NODE_PUBLIC_IP", "").strip()
-AGENT_PORT = int(os.environ.get("AGENT_PORT", "9000"))
-CONTROLLER_WS_URL = os.environ.get(
-    "CONTROLLER_WS_URL", "ws://192.168.29.102:8000/api/nodes/ws"
-)
+NODE_NAME = _get_cfg("NODE_NAME", os.environ.get("NODE_NAME", "laptop-worker-1"))
+NODE_PUBLIC_IP = _get_cfg("NODE_PUBLIC_IP", os.environ.get("NODE_PUBLIC_IP", "")).strip()
+AGENT_PORT = int(_get_cfg("AGENT_PORT", os.environ.get("AGENT_PORT", "9000")))
 SERVERS_ROOT_DIR = Path(
     os.environ.get("SERVERS_ROOT_DIR", f"./agent_storage/{NODE_NAME}")
 ).resolve()
@@ -284,6 +390,10 @@ class DeploymentStartPayload(BaseModel):
     health_check_path: str | None = None
     command: list[str] | str | None = None
     network_aliases: list[str] | None = None
+    cleanup_old: bool = True
+
+class DeploymentCleanupOldPayload(BaseModel):
+    keep_container_id: str | None = None
 
 class DatabaseStartPayload(BaseModel):
     docker_image: str
@@ -2015,6 +2125,7 @@ def start_deployment(
             health_check_path=payload.health_check_path,
             command=payload.command,
             network_aliases=payload.network_aliases,
+            cleanup_old=payload.cleanup_old,
         )
         return {
             "status": "running",
@@ -2024,6 +2135,21 @@ def start_deployment(
         }
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/agent/deployments/{deployment_id}/cleanup-old")
+def cleanup_old_deployment_containers(
+    deployment_id: str,
+    payload: DeploymentCleanupOldPayload = DeploymentCleanupOldPayload(),
+    _token: str = Depends(verify_token),
+) -> Any:
+    """Post-cutover blue/green cleanup: stop and prune superseded containers."""
+    _validate_server_id(deployment_id)
+    removed = docker_runtime.cleanup_old_containers(
+        deployment_id=deployment_id,
+        keep_container_id=payload.keep_container_id,
+    )
+    return {"status": "ok", "removed": removed}
 
 
 @app.post("/agent/deployments/{deployment_id}/stop")
@@ -2418,10 +2544,68 @@ def restore_database(db_id: str, payload: DatabaseRestorePayload, _token: str = 
             os.remove(local_path)
 
 
+# ---------------------------------------------------------------------------
+# Hetzner Evacuation & Cold Storage
+# ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Controller Heartbeat
-# ---------------------------------------------------------------------------
+class CreateArchivePayload(BaseModel):
+    user_id: str
+    app_ids: list[str] | None = None
+    include_dbs: bool = True
+    db_configs: list[dict] | None = None
+    hetzner_host: str | None = None
+    hetzner_user: str | None = None
+
+
+class RestoreArchivePayload(BaseModel):
+    user_id: str
+    archive_url: str | None = None
+    hetzner_host: str | None = None
+    hetzner_user: str | None = None
+
+
+@app.post("/agent/evacuation/archive")
+def agent_create_node_archive(payload: CreateArchivePayload, _token: str = Depends(verify_token)) -> Any:
+    from blockhost_agent.evacuator import create_node_archive
+    try:
+        return create_node_archive(
+            user_id=payload.user_id,
+            app_ids=payload.app_ids,
+            include_dbs=payload.include_dbs,
+            db_configs=payload.db_configs,
+            hetzner_host=payload.hetzner_host,
+            hetzner_user=payload.hetzner_user,
+        )
+    except Exception as exc:
+        logger.error("Evacuation archive failed for %s: %s", payload.user_id, exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/agent/evacuation/restore")
+def agent_restore_node_archive(payload: RestoreArchivePayload, _token: str = Depends(verify_token)) -> Any:
+    from blockhost_agent.evacuator import restore_node_archive
+    try:
+        return restore_node_archive(
+            user_id=payload.user_id,
+            archive_url=payload.archive_url,
+            hetzner_host=payload.hetzner_host,
+            hetzner_user=payload.hetzner_user,
+        )
+    except Exception as exc:
+        logger.error("Evacuation restore failed for %s: %s", payload.user_id, exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/agent/users/{username}/lock-ssh")
+def agent_lock_ssh_user(username: str, _token: str = Depends(verify_token)) -> Any:
+    import subprocess
+    try:
+        subprocess.run(["usermod", "-L", username], check=True, capture_output=True)
+        return {"status": "ok", "user": username, "locked": True}
+    except Exception as exc:
+        logger.warning("Could not lock user %s: %s", username, exc)
+        return {"status": "warning", "detail": str(exc)}
+
 
 
 async def _discover_public_ip() -> str:
@@ -2468,13 +2652,23 @@ async def heartbeat_task() -> None:
     retry_delay = 1.0
     max_retry_delay = 30.0
     ws_url = CONTROLLER_WS_URL
+
+    if ws_url.startswith("ws://") and not any(h in ws_url for h in ("127.0.0.1", "localhost", "control-plane")):
+        logger.warning(
+            "Agent connecting over unencrypted ws:// (%s). Use wss:// in production over public networks.",
+            ws_url,
+        )
+
+    # Provide token both in Authorization header (clean) and URL query (backward compatibility)
+    auth_headers = {"Authorization": f"Bearer {AGENT_TOKEN}"}
     separator = "&" if "?" in ws_url else "?"
-    ws_url = f"{ws_url}{separator}token={AGENT_TOKEN}"
+    connect_url = f"{ws_url}{separator}token={AGENT_TOKEN}"
 
     while True:
         try:
             async with websockets.connect(
-                ws_url,
+                connect_url,
+                additional_headers=auth_headers,
                 ping_interval=20,
                 ping_timeout=60,
                 close_timeout=5,
@@ -2531,15 +2725,127 @@ async def heartbeat_task() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Self-Registration and Heartbeat Tasks
+# ---------------------------------------------------------------------------
+
+
+async def _ensure_self_registered() -> None:
+    global AGENT_TOKEN, NODE_ID, NODE_NAME, NODE_PUBLIC_IP
+    token_to_register = REGISTRATION_TOKEN or (AGENT_TOKEN if AGENT_TOKEN.startswith("bh_node_") else "")
+    if not token_to_register:
+        if not NODE_ID:
+            for p in [Path("/etc/blockhost/node_id"), Path("./agent_storage/registered_node.json")]:
+                try:
+                    if p.is_file():
+                        if p.suffix == ".json":
+                            data = json.loads(p.read_text(encoding="utf-8"))
+                            NODE_ID = data.get("node_id", "")
+                        else:
+                            NODE_ID = p.read_text(encoding="utf-8").strip()
+                        if NODE_ID:
+                            break
+                except Exception:
+                    pass
+        return
+
+    logger.info("Initiating first-boot self-registration with control plane (%s)...", CONTROL_PLANE_URL)
+    discovered_ip = NODE_PUBLIC_IP or await _discover_public_ip() or "127.0.0.1"
+    NODE_PUBLIC_IP = discovered_ip
+
+    ram_total = psutil.virtual_memory().total
+    total_ram_mb = int(ram_total // (1024 * 1024))
+    cpu_cores = float(psutil.cpu_count() or 1)
+    disk_total_gb = round(psutil.disk_usage("/").total / (1024**3), 2)
+
+    reg_payload = {
+        "registration_token": token_to_register,
+        "public_ipv4": discovered_ip,
+        "total_ram_mb": total_ram_mb,
+        "cpu_cores": cpu_cores,
+        "agent_port": AGENT_PORT,
+        "node_name": NODE_NAME,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(f"{CONTROL_PLANE_URL}/api/v1/nodes/register", json=reg_payload)
+            if resp.status_code == 200:
+                data = resp.json()
+                AGENT_TOKEN = data["agent_api_key"]
+                NODE_ID = data["node_id"]
+                if data.get("node_name"):
+                    NODE_NAME = data["node_name"]
+                _save_registered_node(NODE_ID, AGENT_TOKEN, NODE_NAME)
+                logger.info("Successfully registered with control plane! Node ID: %s", NODE_ID)
+            else:
+                logger.warning("Self-registration returned HTTP %d: %s", resp.status_code, resp.text)
+    except Exception as exc:
+        logger.error("Failed to self-register with control plane: %s", exc)
+
+
+async def http_heartbeat_task() -> None:
+    """Heartbeat reporter every 30 seconds (POST /api/v1/nodes/{id}/heartbeat)."""
+    global NODE_ID, AGENT_TOKEN, CONTROL_PLANE_URL
+    retry_delay = 5.0
+    while True:
+        try:
+            await asyncio.sleep(30)
+            if not NODE_ID:
+                continue
+
+            ram = psutil.virtual_memory()
+            disk = psutil.disk_usage("/")
+            cpu = psutil.cpu_percent(interval=None)
+            running_deployments = await asyncio.to_thread(docker_runtime.list_managed_containers)
+
+            payload = {
+                "ram_used_mb": int(ram.used // (1024 * 1024)),
+                "total_ram_mb": int(ram.total // (1024 * 1024)),
+                "cpu_usage_percent": cpu,
+                "cpu_cores": float(psutil.cpu_count() or 1),
+                "disk_used_gb": round(disk.used / (1024**3), 2),
+                "disk_total_gb": round(disk.total / (1024**3), 2),
+                "deployment_health": dict(_deployment_health),
+                "containers": running_deployments,
+            }
+
+            headers = {
+                "Authorization": f"Bearer {AGENT_TOKEN}",
+                "Content-Type": "application/json",
+            }
+            url = f"{CONTROL_PLANE_URL}/api/v1/nodes/{NODE_ID}/heartbeat"
+
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                if resp.status_code == 200:
+                    retry_delay = 5.0
+                else:
+                    logger.warning("HTTP Heartbeat to %s returned %d: %s", url, resp.status_code, resp.text)
+
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.warning("HTTP heartbeat error: %s. Retrying in %.1fs...", e, retry_delay)
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 30.0)
+
+
+# ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    await _ensure_self_registered()
+
     task = asyncio.create_task(heartbeat_task())
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
+
+    http_hb_task = asyncio.create_task(http_heartbeat_task())
+    _background_tasks.add(http_hb_task)
+    http_hb_task.add_done_callback(_background_tasks.discard)
 
     health_task = asyncio.create_task(_health_check_loop())
     _background_tasks.add(health_task)

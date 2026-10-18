@@ -142,3 +142,16 @@ def list_s3_objects(prefix: str) -> list[str]:
         logger.warning("Failed to list s3://%s/%s: %s", bucket, prefix, e)
     return results
 
+
+def get_s3_presigned_url(object_key: str, expiration: int = 3600) -> str:
+    """Generate a presigned GET URL for an S3 object."""
+    require_s3_configured()
+    client = get_s3_client()
+    bucket = get_bucket_name()
+    return client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket, "Key": object_key},
+        ExpiresIn=expiration,
+    )
+
+

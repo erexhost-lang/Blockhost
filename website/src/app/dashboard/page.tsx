@@ -3,40 +3,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { motion, AnimatePresence } from 'framer-motion';
-import {
-  Activity,
-  AlertCircle,
-  ArrowRight,
-  Check,
-  ChevronRight,
-  Clock,
-  Coins,
-  Copy,
-  Cpu,
-  Database,
-  ExternalLink,
-  Flame,
-  Globe,
-  HardDrive,
-  Layers,
-  Loader2,
-  Lock,
-  LogOut,
-  MoonStar,
-  Play,
-  Plus,
-  RefreshCw,
-  Rocket,
-  Server,
-  Shield,
-  ShieldCheck,
-  Square,
-  Terminal,
-  Trash2,
-  X,
-  Zap,
-} from 'lucide-react';
 import {
   AppDeployment,
   DatabaseInstance,
@@ -48,9 +14,11 @@ import {
   getUser,
   getToken,
   clearAuth,
+  apiGetMe,
   apiGetSubscription,
   apiGetCredits,
   apiGetCreditPacks,
+  apiCheckoutPack,
   apiGetApps,
   apiCreateApp,
   apiDeployApp,
@@ -69,7 +37,6 @@ import {
   CreateAppPayload,
   CreateDatabasePayload,
 } from '@/lib/api';
-import { BlockhostMark } from '@/components/Navbar';
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -123,19 +90,19 @@ export default function DashboardPage() {
   const PRESETS: Record<string, { image: string; port: number; name: string; desc: string }> = {
     'python-fastapi': {
       name: 'Python FastAPI',
-      desc: 'Modern, high-performance async API template',
+      desc: 'Modern, high-performance async API template with uvicorn',
       image: 'python:3.11-slim',
       port: 8000,
     },
     'node-web': {
-      name: 'Node.js Server',
-      desc: 'Node.js 20 lightweight microservice',
+      name: 'Node.js Microservice',
+      desc: 'Node.js 20 lightweight microservice with Alpine Linux',
       image: 'node:20-alpine',
       port: 3000,
     },
     'httpbin': {
-      name: 'HTTPBin Testing Service',
-      desc: 'HTTP request & response test service',
+      name: 'HTTPBin Testing Enclave',
+      desc: 'HTTP request & response test sandbox',
       image: 'kennethreitz/httpbin',
       port: 80,
     },
@@ -150,13 +117,14 @@ export default function DashboardPage() {
   // Load all dashboard data
   const loadDashboardData = useCallback(async () => {
     try {
-      const [subRes, creditsRes, packsRes, appsRes, dbsRes, projsRes] = await Promise.allSettled([
+      const [subRes, creditsRes, packsRes, appsRes, dbsRes, projsRes, meRes] = await Promise.allSettled([
         apiGetSubscription(),
         apiGetCredits(),
         apiGetCreditPacks(),
         apiGetApps(),
         apiGetDatabases(),
         apiGetProjects(),
+        apiGetMe(),
       ]);
 
       if (subRes.status === 'fulfilled') setSubData(subRes.value);
@@ -165,6 +133,7 @@ export default function DashboardPage() {
       if (appsRes.status === 'fulfilled') setApps(appsRes.value);
       if (dbsRes.status === 'fulfilled') setDatabases(dbsRes.value);
       if (projsRes.status === 'fulfilled') setProjects(projsRes.value);
+      if (meRes.status === 'fulfilled') setUser(meRes.value);
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
     } finally {
@@ -194,30 +163,27 @@ export default function DashboardPage() {
     router.push('/login');
   };
 
-  // Calculations for Published Apps remaining
+  // Quotas
   const maxApps = subData?.entitlements?.max_apps ?? 3;
   const publishedAppsCount = apps.length;
   const isUnlimitedApps = maxApps === -1;
-  const appsLeft = isUnlimitedApps ? 'Unlimited' : Math.max(0, maxApps - publishedAppsCount);
-  const appsQuotaPct = isUnlimitedApps ? 0 : Math.min(100, Math.round((publishedAppsCount / maxApps) * 100));
+  const appsLeft = isUnlimitedApps ? 'UNLIMITED' : Math.max(0, maxApps - publishedAppsCount);
 
-  // Calculations for Databases remaining
   const maxDbs = subData?.entitlements?.max_databases ?? 1;
   const currentDbsCount = databases.length;
   const isUnlimitedDbs = maxDbs === -1;
-  const dbsLeft = isUnlimitedDbs ? 'Unlimited' : Math.max(0, maxDbs - currentDbsCount);
-  const dbsQuotaPct = isUnlimitedDbs ? 0 : Math.min(100, Math.round((currentDbsCount / maxDbs) * 100));
+  const dbsLeft = isUnlimitedDbs ? 'UNLIMITED' : Math.max(0, maxDbs - currentDbsCount);
 
-  // Create App Handler
+  // Handlers
   const handleCreateApp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!appName.trim()) {
-      setAppError('Please enter an application name.');
+      setAppError('APPLICATION IDENTIFIER REQUIRED.');
       return;
     }
 
     if (!isUnlimitedApps && publishedAppsCount >= maxApps) {
-      setAppError(`App quota reached (${maxApps}/${maxApps}). Upgrade your plan to publish more apps.`);
+      setAppError(`QUOTA REACHED (${maxApps}/${maxApps}). UPGRADE PLAN TO DEPLOY MORE CONTAINERS.`);
       return;
     }
 
@@ -235,7 +201,7 @@ export default function DashboardPage() {
       chosenPort = preset.port;
     } else if (sourceType === 'github') {
       if (!githubUrl.trim()) {
-        setAppError('Please enter a GitHub repository URL.');
+        setAppError('GITHUB REPOSITORY URL REQUIRED.');
         setCreatingApp(false);
         return;
       }
@@ -244,7 +210,7 @@ export default function DashboardPage() {
       chosenImage = '';
     } else {
       if (!chosenImage) {
-        setAppError('Please enter a Docker image name.');
+        setAppError('DOCKER IMAGE DESIGNATION REQUIRED.');
         setCreatingApp(false);
         return;
       }
@@ -264,11 +230,10 @@ export default function DashboardPage() {
 
       const newApp = await apiCreateApp(payload);
 
-      // Trigger automatic initial deploy
       try {
         await apiDeployApp(newApp.id);
       } catch (deployErr) {
-        console.warn('Initial deploy trigger notice:', deployErr);
+        console.warn('Initial deploy notice:', deployErr);
       }
 
       setShowDeployModal(false);
@@ -277,22 +242,21 @@ export default function DashboardPage() {
       setGithubUrl('');
       await loadDashboardData();
     } catch (err: any) {
-      setAppError(err?.message || 'Failed to deploy app.');
+      setAppError(err?.message || 'FAILED TO INITIALIZE CONTAINER DEPLOYMENT.');
     } finally {
       setCreatingApp(false);
     }
   };
 
-  // Create Database Handler
   const handleCreateDb = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!dbName.trim()) {
-      setDbError('Please enter a database name.');
+      setDbError('DATABASE INSTANCE NAME REQUIRED.');
       return;
     }
 
     if (!isUnlimitedDbs && currentDbsCount >= maxDbs) {
-      setDbError(`Database quota reached (${maxDbs}/${maxDbs}). Upgrade to Pro for 10 managed databases.`);
+      setDbError(`DATABASE QUOTA REACHED (${maxDbs}/${maxDbs}). UPGRADE TO PRO.`);
       return;
     }
 
@@ -300,7 +264,6 @@ export default function DashboardPage() {
     setDbError(null);
 
     try {
-      // Ensure user has at least one project
       let targetProjectId = projects[0]?.id;
       if (!targetProjectId) {
         const newProj = await apiCreateProject('Default Project');
@@ -326,13 +289,12 @@ export default function DashboardPage() {
       setCreatedDbResult(result);
       await loadDashboardData();
     } catch (err: any) {
-      setDbError(err?.message || 'Failed to create database.');
+      setDbError(err?.message || 'DATABASE PROVISIONING FAILED.');
     } finally {
       setCreatingDb(false);
     }
   };
 
-  // App Action Handlers
   const handleRestartApp = async (id: string) => {
     try {
       await apiRestartApp(id);
@@ -352,7 +314,7 @@ export default function DashboardPage() {
   };
 
   const handleDeleteApp = async (id: string, name: string) => {
-    if (!confirm(`Are you sure you want to permanently delete app "${name}"?`)) return;
+    if (!confirm(`CONFIRM: PERMANENTLY DESTROY CONTAINER "${name}"?`)) return;
     try {
       await apiDeleteApp(id);
       await loadDashboardData();
@@ -368,19 +330,32 @@ export default function DashboardPage() {
       const res = await apiGetAppLogs(app.id);
       if (Array.isArray(res)) {
         setAppLogs(res);
+      } else if (res && Array.isArray((res as any).lines)) {
+        setAppLogs((res as any).lines);
       } else if (res && Array.isArray((res as any).logs)) {
         setAppLogs((res as any).logs);
       } else {
-        setAppLogs(['No log entries recorded yet. Container may still be starting.']);
+        setAppLogs(['[SYSTEM]: No stdout lines recorded yet. Container initializing.']);
       }
     } catch {
-      setAppLogs(['Could not retrieve container logs. Container may not be running yet.']);
+      setAppLogs(['[ERROR]: Failed to fetch logs from hypervisor socket.']);
     } finally {
       setLoadingLogs(false);
     }
   };
 
-  // Database Action Handlers
+  const handleBuyPack = async (packId: string) => {
+    try {
+      const res = await apiCheckoutPack(packId);
+      if (res && res.checkout_url) {
+        window.location.href = res.checkout_url;
+        return;
+      }
+    } catch (err: any) {
+      alert(`Checkout failed: ${err?.message || 'Unknown error'}`);
+    }
+  };
+
   const handleStartDb = async (id: string) => {
     try {
       await apiStartDatabase(id);
@@ -409,7 +384,7 @@ export default function DashboardPage() {
   };
 
   const handleDeleteDb = async (id: string, name: string) => {
-    if (!confirm(`Are you sure you want to delete database "${name}"? All data inside will be wiped.`)) return;
+    if (!confirm(`CONFIRM: PERMANENTLY DESTROY DATABASE "${name}"? DATA WILL BE IRRECOVERABLE.`)) return;
     try {
       await apiDeleteDatabase(id);
       await loadDashboardData();
@@ -420,677 +395,450 @@ export default function DashboardPage() {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-black text-white flex flex-col items-center justify-center">
-        <BlockhostMark className="h-10 w-10 animate-pulse brightness-125 mb-4" />
-        <div className="flex items-center gap-2 text-sm font-mono text-zinc-400">
-          <Loader2 className="h-4 w-4 animate-spin text-zinc-300" /> Loading Blockhost Cloud Console...
+      <div className="min-h-screen bg-[#060606] text-[#F3F3EF] flex flex-col items-center justify-center font-mono">
+        <div className="hud-micro text-vermilion mb-2 flex items-center gap-2">
+          <span className="w-2 h-2 bg-vermilion inline-block animate-ping" />
+          <span>INITIALIZING CONSOLE TELEMETRY...</span>
         </div>
+        <div className="hud-micro text-muted">CONNECTING TO GVISOR HYPERVISOR // SFO-01</div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-black text-zinc-100 flex flex-col selection:bg-white/20">
-      {/* Top Navigation */}
-      <header className="sticky top-0 z-40 border-b border-zinc-900 bg-black/85 backdrop-blur-xl">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6">
-          <div className="flex items-center gap-6">
-            <Link href="/" className="flex items-center gap-2.5">
-              <BlockhostMark className="h-7 w-7 brightness-125" />
-              <span className="text-sm font-bold tracking-tight text-white">Blockhost</span>
-              <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">Console</span>
-            </Link>
-
-            <nav className="hidden md:flex items-center gap-1 font-mono text-xs">
-              <button
-                onClick={() => setActiveTab('apps')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors ${
-                  activeTab === 'apps' ? 'bg-white/10 text-white font-medium' : 'text-zinc-400 hover:text-white'
-                }`}
-              >
-                <Rocket className="h-3.5 w-3.5" /> Apps & Websites ({apps.length})
-              </button>
-              <button
-                onClick={() => setActiveTab('databases')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors ${
-                  activeTab === 'databases' ? 'bg-white/10 text-white font-medium' : 'text-zinc-400 hover:text-white'
-                }`}
-              >
-                <Database className="h-3.5 w-3.5" /> Databases ({databases.length})
-              </button>
-              <button
-                onClick={() => setActiveTab('wallet')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors ${
-                  activeTab === 'wallet' ? 'bg-white/10 text-white font-medium' : 'text-zinc-400 hover:text-white'
-                }`}
-              >
-                <Coins className="h-3.5 w-3.5" /> Wallet & Credits
-              </button>
-              <button
-                onClick={() => setActiveTab('limits')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors ${
-                  activeTab === 'limits' ? 'bg-white/10 text-white font-medium' : 'text-zinc-400 hover:text-white'
-                }`}
-              >
-                <Layers className="h-3.5 w-3.5" /> Plan & Limits
-              </button>
-            </nav>
-          </div>
-
-          <div className="flex items-center gap-3">
-            {/* Wallet Quick Balance Chip */}
-            <button
-              onClick={() => {
-                setActiveTab('wallet');
-                setShowWalletModal(true);
-              }}
-              className="flex items-center gap-2 rounded-full border border-amber-500/20 bg-amber-500/10 px-3 py-1 text-xs text-amber-300 hover:bg-amber-500/20 transition-all font-mono"
-              title="Click to view Wallet and Credit Packs"
-            >
-              <Coins className="h-3.5 w-3.5 text-amber-400" />
-              <span>{(credits?.balance ?? user?.blockcoin_balance ?? 0).toLocaleString()} credits</span>
-              <span className="text-[10px] text-amber-400/70">(${((credits?.balance ?? user?.blockcoin_balance ?? 0) / 100).toFixed(2)})</span>
-            </button>
-
-            {/* Refresh Button */}
-            <button
-              onClick={handleRefresh}
-              className={`p-1.5 rounded-md text-zinc-400 hover:text-white border border-zinc-800 hover:border-zinc-700 transition-colors ${
-                refreshing ? 'animate-spin' : ''
-              }`}
-              title="Refresh resources"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-
-            {/* User Profile & Sign Out */}
-            <div className="flex items-center gap-2 border-l border-zinc-800 pl-3">
-              <span className="font-mono text-xs text-zinc-400 hidden sm:inline-block max-w-[120px] truncate">
-                {user?.email || 'User'}
-              </span>
-              <button
-                onClick={handleLogout}
-                className="p-1.5 rounded-md text-zinc-400 hover:text-red-400 transition-colors"
-                title="Log out"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
+    <div className="min-h-screen bg-[#060606] text-[#F3F3EF] flex flex-col font-mono selection:bg-[#E63900] selection:text-[#F3F3EF]">
+      {/* Top Console Navigation Bar */}
+      <header className="sticky top-0 z-40 border-b border-hairline bg-[#060606]/95 backdrop-blur-md px-5 sm:px-8 py-3.5 flex flex-wrap items-center justify-between gap-4">
+        {/* Left: Brand & System Header */}
+        <div className="flex items-center gap-4">
+          <Link href="/" className="hud-micro text-foreground font-bold flex items-center gap-2 hover:text-vermilion transition-colors">
+            <span className="w-2 h-2 bg-vermilion inline-block" />
+            <span>BLOCKHOST // SYS.CONSOLE</span>
+          </Link>
+          <span className="hidden sm:inline-block hud-micro text-muted">
+            CLUSTER: SFO-01 // BARE-METAL KERNEL
+          </span>
         </div>
 
-        {/* Mobile Tab Bar */}
-        <div className="flex md:hidden border-t border-zinc-900 px-4 py-2 gap-2 overflow-x-auto text-xs font-mono">
-          <button
-            onClick={() => setActiveTab('apps')}
-            className={`px-2.5 py-1 rounded ${activeTab === 'apps' ? 'bg-white/10 text-white' : 'text-zinc-400'}`}
-          >
-            Apps ({apps.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('databases')}
-            className={`px-2.5 py-1 rounded ${activeTab === 'databases' ? 'bg-white/10 text-white' : 'text-zinc-400'}`}
-          >
-            Databases ({databases.length})
-          </button>
+        {/* Right: Telemetry & User Controls */}
+        <div className="flex items-center gap-3">
+          <div className="hidden md:flex items-center gap-2 border border-hairline bg-[#0E0E0E] px-3 py-1 hud-micro">
+            <span className="pulse-vermilion inline-block w-1.5 h-1.5 bg-vermilion" />
+            <span className="text-foreground">200 OK</span>
+            <span className="text-muted">// 14MS EDGE</span>
+          </div>
+
           <button
             onClick={() => setActiveTab('wallet')}
-            className={`px-2.5 py-1 rounded ${activeTab === 'wallet' ? 'bg-white/10 text-white' : 'text-zinc-400'}`}
+            className="hud-micro border border-hairline bg-[#0E0E0E] px-3 py-1 hover:border-vermilion transition-colors"
           >
-            Wallet
+            CREDITS: <span className="text-vermilion font-bold">{credits?.balance ?? user?.blockcoin_balance ?? 0}</span> <span className="text-muted text-[9px]">($1/CREDIT)</span>
           </button>
+
           <button
-            onClick={() => setActiveTab('limits')}
-            className={`px-2.5 py-1 rounded ${activeTab === 'limits' ? 'bg-white/10 text-white' : 'text-zinc-400'}`}
+            onClick={handleRefresh}
+            disabled={refreshing}
+            className="btn-brutalist px-3 py-1 text-[10px] font-bold"
+            title="Refresh cluster data"
           >
-            Plan Limits
+            {refreshing ? '[ SYNCING... ]' : '[ SYNC ]'}
+          </button>
+
+          <button
+            onClick={handleLogout}
+            className="btn-brutalist px-3 py-1 text-[10px] text-muted hover:text-vermilion hover:border-vermilion"
+          >
+            [ LOGOUT ]
           </button>
         </div>
       </header>
 
-      {/* Main Container */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-8 sm:px-6">
-        {/* Top Summary Banner — HOW MANY APPS LEFT & WALLET MONITORING */}
-        <div className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {/* Card 1: Apps Published & Remaining (Direct answer to user prompt!) */}
-          <div className="rounded-xl border border-white/10 bg-zinc-950/70 p-5 shadow-lg backdrop-blur relative overflow-hidden">
-            <div className="flex items-center justify-between text-xs text-zinc-400 mb-2">
-              <span className="font-mono uppercase tracking-wider text-[11px]">Apps Left To Publish</span>
-              <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] font-mono uppercase text-zinc-300">
-                {subData?.plan?.name || 'Hobby'}
-              </span>
+      {/* Main Console Layout */}
+      <div className="flex-1 px-5 sm:px-8 py-8 max-w-7xl w-full mx-auto space-y-8">
+        {/* System Status Eyebrow Row */}
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-hairline pb-6">
+          <div>
+            <div className="hud-micro text-vermilion mb-1">
+              OPERATOR: {user?.email || 'DEV@BLOCKHOST.IO'}
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-extrabold tracking-tight text-white">{appsLeft}</span>
-              <span className="text-xs text-zinc-400 font-mono">
-                {isUnlimitedApps ? 'unlimited quota' : `apps available`}
-              </span>
-            </div>
-            <div className="mt-3">
-              <div className="flex justify-between text-[11px] font-mono text-zinc-500 mb-1">
-                <span>{publishedAppsCount} published</span>
-                <span>{isUnlimitedApps ? '∞' : `${maxApps} max`}</span>
-              </div>
-              <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-all duration-500 ${
-                    appsQuotaPct >= 100 ? 'bg-amber-500' : 'bg-white'
-                  }`}
-                  style={{ width: `${appsQuotaPct}%` }}
-                />
-              </div>
-            </div>
-            {appsQuotaPct >= 100 && (
-              <p className="mt-2 text-[11px] text-amber-400 font-mono">
-                Limit reached. Upgrade to Pro for 25 apps.
-              </p>
-            )}
+            <h1 className="font-display font-bold text-3xl sm:text-4xl text-foreground uppercase tracking-tight">
+              AUTONOMOUS CLUSTER MANAGER
+            </h1>
+            <p className="hud-micro text-muted mt-1 normal-case text-xs">
+              Direct telemetry into self-healing microVMs, PostgreSQL databases, and edge routers.
+            </p>
           </div>
 
-          {/* Card 2: Managed Databases */}
-          <div className="rounded-xl border border-white/10 bg-zinc-950/70 p-5 shadow-lg backdrop-blur">
-            <div className="flex items-center justify-between text-xs text-zinc-400 mb-2">
-              <span className="font-mono uppercase tracking-wider text-[11px]">Databases Left</span>
-              <Database className="h-4 w-4 text-zinc-500" />
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-extrabold tracking-tight text-white">{dbsLeft}</span>
-              <span className="text-xs text-zinc-400 font-mono">
-                {isUnlimitedDbs ? 'unlimited quota' : 'databases left'}
-              </span>
-            </div>
-            <div className="mt-3">
-              <div className="flex justify-between text-[11px] font-mono text-zinc-500 mb-1">
-                <span>{currentDbsCount} active</span>
-                <span>{isUnlimitedDbs ? '∞' : `${maxDbs} included`}</span>
-              </div>
-              <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-all duration-500 ${
-                    dbsQuotaPct >= 100 ? 'bg-amber-500' : 'bg-emerald-500'
-                  }`}
-                  style={{ width: `${dbsQuotaPct}%` }}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Card 3: Wallet & Credits */}
-          <div className="rounded-xl border border-white/10 bg-zinc-950/70 p-5 shadow-lg backdrop-blur">
-            <div className="flex items-center justify-between text-xs text-zinc-400 mb-2">
-              <span className="font-mono uppercase tracking-wider text-[11px]">Wallet Balance</span>
-              <Coins className="h-4 w-4 text-amber-400" />
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-extrabold tracking-tight text-white">
-                {(credits?.balance ?? user?.blockcoin_balance ?? 0).toLocaleString()}
-              </span>
-              <span className="text-xs text-zinc-400 font-mono">credits</span>
-            </div>
-            <div className="mt-3 flex items-center justify-between">
-              <span className="text-xs text-zinc-400 font-mono">
-                USD Value: <span className="text-zinc-200 font-medium">${((credits?.balance ?? user?.blockcoin_balance ?? 0) / 100).toFixed(2)}</span>
-              </span>
-              <button
-                onClick={() => {
-                  setActiveTab('wallet');
-                  setShowWalletModal(true);
-                }}
-                className="text-[11px] font-mono text-amber-400 hover:text-amber-300 underline underline-offset-2"
-              >
-                + Top Up
-              </button>
-            </div>
-          </div>
-
-          {/* Card 4: Platform Plan Status */}
-          <div className="rounded-xl border border-white/10 bg-zinc-950/70 p-5 shadow-lg backdrop-blur">
-            <div className="flex items-center justify-between text-xs text-zinc-400 mb-2">
-              <span className="font-mono uppercase tracking-wider text-[11px]">Active Plan</span>
-              <ShieldCheck className="h-4 w-4 text-emerald-400" />
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-extrabold tracking-tight text-white capitalize">
-                {subData?.plan?.tier || 'Hobby'}
-              </span>
-              <span className="text-xs text-zinc-400 font-mono">
-                {subData?.plan?.price_monthly ? `$${subData.plan.price_monthly}/mo` : 'Free'}
-              </span>
-            </div>
-            <div className="mt-3 flex items-center justify-between">
-              <span className="text-xs text-zinc-400 font-mono">Auto-sleep: 15 min idle</span>
-              <button
-                onClick={() => setActiveTab('limits')}
-                className="text-[11px] font-mono text-zinc-300 hover:text-white flex items-center gap-1"
-              >
-                View Limits <ChevronRight className="h-3 w-3" />
-              </button>
-            </div>
+          {/* Quick Trigger Buttons */}
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => {
+                setShowDeployModal(true);
+                setAppError(null);
+              }}
+              className="btn-brutalist-vermilion px-4 py-2.5 text-xs font-bold"
+            >
+              [ + DEPLOY APPLICATION ]
+            </button>
+            <button
+              onClick={() => {
+                setShowDbModal(true);
+                setDbError(null);
+                setCreatedDbResult(null);
+              }}
+              className="btn-brutalist px-4 py-2.5 text-xs font-bold"
+            >
+              [ + PROVISION DATABASE ]
+            </button>
           </div>
         </div>
 
-        {/* ========================================================================= */}
-        {/* TAB 1: APPS & WEBSITES */}
-        {/* ========================================================================= */}
+        {/* Tab Navigation */}
+        <div className="flex border-b border-hairline gap-2 overflow-x-auto pb-px">
+          <button
+            onClick={() => setActiveTab('apps')}
+            className={`px-4 py-2 text-xs font-mono uppercase tracking-wider transition-all border-b-2 ${
+              activeTab === 'apps'
+                ? 'border-vermilion text-foreground font-bold bg-white/[0.02]'
+                : 'border-transparent text-muted hover:text-foreground'
+            }`}
+          >
+            01 // APPLICATIONS [{apps.length}/{isUnlimitedApps ? '∞' : maxApps}]
+          </button>
+          <button
+            onClick={() => setActiveTab('databases')}
+            className={`px-4 py-2 text-xs font-mono uppercase tracking-wider transition-all border-b-2 ${
+              activeTab === 'databases'
+                ? 'border-vermilion text-foreground font-bold bg-white/[0.02]'
+                : 'border-transparent text-muted hover:text-foreground'
+            }`}
+          >
+            02 // DATABASES [{databases.length}/{isUnlimitedDbs ? '∞' : maxDbs}]
+          </button>
+          <button
+            onClick={() => setActiveTab('wallet')}
+            className={`px-4 py-2 text-xs font-mono uppercase tracking-wider transition-all border-b-2 ${
+              activeTab === 'wallet'
+                ? 'border-vermilion text-foreground font-bold bg-white/[0.02]'
+                : 'border-transparent text-muted hover:text-foreground'
+            }`}
+          >
+            03 // WALLET &amp; CREDITS [{credits?.balance ?? 0}]
+          </button>
+          <button
+            onClick={() => setActiveTab('limits')}
+            className={`px-4 py-2 text-xs font-mono uppercase tracking-wider transition-all border-b-2 ${
+              activeTab === 'limits'
+                ? 'border-vermilion text-foreground font-bold bg-white/[0.02]'
+                : 'border-transparent text-muted hover:text-foreground'
+            }`}
+          >
+            04 // QUOTAS &amp; HARDWARE SPECS
+          </button>
+        </div>
+
+        {/* ============================================================== */}
+        {/* TAB 01: APPLICATIONS                                           */}
+        {/* ============================================================== */}
         {activeTab === 'apps' && (
           <div className="space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-zinc-900 pb-4">
-              <div>
-                <h1 className="text-lg font-semibold tracking-tight text-white">Deployed Applications & Websites</h1>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Containers run with isolated sandboxing, instant TLS, and auto-sleep scaling.
-                </p>
-              </div>
-
-              <button
-                onClick={() => {
-                  setShowDeployModal(true);
-                  setAppError(null);
-                }}
-                disabled={!isUnlimitedApps && publishedAppsCount >= maxApps}
-                className="cta-glow flex items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black transition-all hover:bg-zinc-200 disabled:opacity-40 disabled:pointer-events-none"
-              >
-                <Plus className="h-4 w-4" /> Deploy New App
-              </button>
+            <div className="flex items-center justify-between hud-micro text-muted">
+              <span>ACTIVE GVISOR ENCLAVES // AUTOHEALER ACTIVE</span>
+              <span>SLOTS AVAILABLE: {appsLeft}</span>
             </div>
 
             {apps.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-950/40 p-12 text-center">
-                <Rocket className="mx-auto h-10 w-10 text-zinc-600 mb-3" />
-                <h3 className="text-sm font-semibold text-white">No applications deployed yet</h3>
-                <p className="mt-1 text-xs text-zinc-400 max-w-sm mx-auto">
-                  Deploy your first web application or microservice from a preset, Docker image, or GitHub repo.
+              <div className="border border-hairline bg-[#0A0A0A] p-12 text-center space-y-4">
+                <div className="hud-micro text-vermilion font-bold">[ NO WORKLOADS DEPLOYED ]</div>
+                <h3 className="font-display font-bold text-xl uppercase text-foreground">
+                  The cluster has no active containers
+                </h3>
+                <p className="hud-micro text-muted max-w-md mx-auto normal-case text-xs">
+                  Deploy a Python FastAPI microservice, Next.js web application, or custom Docker image.
                 </p>
-                <div className="mt-6 flex justify-center">
-                  <button
-                    onClick={() => setShowDeployModal(true)}
-                    className="flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors"
-                  >
-                    <Plus className="h-4 w-4" /> Deploy App Now
-                  </button>
-                </div>
+                <button
+                  onClick={() => setShowDeployModal(true)}
+                  className="btn-brutalist-vermilion px-5 py-2.5 text-xs font-bold mt-2"
+                >
+                  [ DEPLOY FIRST CONTAINER ]
+                </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                {apps.map((app) => {
-                  const isRunning = app.state === 'running';
-                  const isBuilding = app.state === 'building';
-                  const isError = app.state === 'error' || app.state === 'crash_loop';
-                  const liveUrl = app.public_url || (app.default_domain ? `https://${app.default_domain}` : null);
+              <div className="border border-hairline overflow-x-auto">
+                <table className="w-full text-left font-mono border-collapse min-w-[760px]">
+                  <thead>
+                    <tr className="border-b border-hairline bg-[#0E0E0E] hud-micro text-muted">
+                      <th className="p-4 font-semibold">APPLICATION &amp; INGESTION</th>
+                      <th className="p-4 font-semibold">STATE // AUTOHEAL</th>
+                      <th className="p-4 font-semibold">PORT &amp; PUBLIC URL</th>
+                      <th className="p-4 font-semibold">ENCLAVE LIMITS</th>
+                      <th className="p-4 font-semibold text-right">ACTIONS</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-hairline">
+                    {apps.map((app) => {
+                      const isRunning = app.state === 'running';
+                      const isSuspended = app.state === 'suspended';
+                      const isBuilding = app.state === 'building' || app.state === 'created';
+                      const isError = app.state === 'error' || app.state === 'crash_loop';
 
-                  return (
-                    <div
-                      key={app.id}
-                      className="rounded-xl border border-white/10 bg-zinc-950/80 p-5 shadow-lg backdrop-blur flex flex-col justify-between"
-                    >
-                      <div>
-                        <div className="flex items-start justify-between gap-3 mb-3">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <h3 className="text-base font-semibold text-white tracking-tight">{app.name}</h3>
-                              <span
-                                className={`flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-mono uppercase tracking-wider ${
-                                  isRunning
-                                    ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                                    : isBuilding
-                                    ? 'bg-amber-500/10 text-amber-400 border border-amber-500/30'
-                                    : isError
-                                    ? 'bg-red-500/10 text-red-400 border border-red-500/30'
-                                    : 'bg-zinc-800 text-zinc-400'
-                                }`}
-                              >
-                                <span
-                                  className={`h-1.5 w-1.5 rounded-full ${
-                                    isRunning
-                                      ? 'bg-emerald-400 animate-pulse'
-                                      : isBuilding
-                                      ? 'bg-amber-400 animate-ping'
-                                      : isError
-                                      ? 'bg-red-400'
-                                      : 'bg-zinc-500'
-                                  }`}
-                                />
-                                {app.state}
+                      return (
+                        <tr key={app.id} className="hover:bg-white/[0.02] transition-colors">
+                          <td className="p-4">
+                            <div className="font-bold text-foreground text-sm flex items-center gap-2">
+                              <span>{app.name}</span>
+                              <span className="hud-micro text-[9px] text-muted border border-hairline px-1.5 py-0.2">
+                                {app.source_type}
                               </span>
                             </div>
-                            <p className="text-xs font-mono text-zinc-500 mt-1 truncate max-w-sm">
-                              {app.docker_image || app.github_repo_url || 'Custom Source'}
-                            </p>
-                          </div>
+                            <div className="hud-micro text-muted text-[10px] mt-1 truncate max-w-xs">
+                              {app.docker_image || app.github_repo_url || 'gVisor microVM'}
+                            </div>
+                          </td>
 
-                          <div className="flex items-center gap-1.5">
+                          <td className="p-4 font-mono text-xs">
                             {isRunning && (
-                              <button
-                                onClick={() => handleStopApp(app.id)}
-                                className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-amber-400 hover:border-zinc-700 transition-colors"
-                                title="Stop container"
-                              >
-                                <Square className="h-3.5 w-3.5" />
-                              </button>
+                              <span className="text-foreground font-bold flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 bg-vermilion inline-block" />
+                                [ ACTIVE // RUNNING ]
+                              </span>
                             )}
-                            <button
-                              onClick={() => handleRestartApp(app.id)}
-                              className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700 transition-colors"
-                              title="Restart / Redeploy"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              onClick={() => handleViewLogs(app)}
-                              className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700 transition-colors"
-                              title="View container logs"
-                            >
-                              <Terminal className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              onClick={() => handleDeleteApp(app.id, app.name)}
-                              className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-red-400 hover:border-zinc-700 transition-colors"
-                              title="Delete app"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
+                            {isSuspended && (
+                              <span className="text-muted font-bold flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 bg-amber-500 inline-block" />
+                                [ SLEEPING // 0 WATTS ]
+                              </span>
+                            )}
+                            {isBuilding && (
+                              <span className="text-muted font-bold flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 bg-foreground inline-block animate-pulse" />
+                                [ COMPILING ]
+                              </span>
+                            )}
+                            {isError && (
+                              <span className="text-vermilion font-bold flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 bg-vermilion inline-block" />
+                                [ PANIC // RECOVERING ]
+                              </span>
+                            )}
+                          </td>
 
-                        {app.error_message && (
-                          <div className="mb-4 rounded-lg border border-red-500/20 bg-red-500/10 p-2.5 text-[11px] font-mono text-red-300">
-                            {app.error_message}
-                          </div>
-                        )}
+                          <td className="p-4 font-mono text-xs">
+                            <div className="text-muted text-[10px]">PORT {app.internal_port}</div>
+                            {app.public_url ? (
+                              <a
+                                href={app.public_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-foreground hover:text-vermilion underline decoration-hairline text-xs font-semibold block mt-0.5"
+                              >
+                                {app.public_url} ↗
+                              </a>
+                            ) : (
+                              <span className="text-muted text-xs">Awaiting Ingress TLS</span>
+                            )}
+                          </td>
 
-                        {/* Specs & URL Bar */}
-                        <div className="grid grid-cols-2 gap-2 text-[11px] font-mono text-zinc-400 bg-zinc-900/60 rounded-lg p-2.5 mb-3 border border-zinc-800/80">
-                          <div>
-                            <span className="text-zinc-500">Port: </span>
-                            <span className="text-zinc-200">:{app.internal_port}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500">RAM: </span>
-                            <span className="text-zinc-200">{app.ram_limit_mb} MB</span>
-                          </div>
-                        </div>
-                      </div>
+                          <td className="p-4 font-mono text-xs text-muted">
+                            <div>{app.ram_limit_mb}MB RAM</div>
+                            <div className="text-[10px]">{app.cpu_limit || 1} DEDICATED VCPU</div>
+                          </td>
 
-                      {/* Live URL Link */}
-                      <div className="pt-2 border-t border-zinc-900 flex items-center justify-between">
-                        {liveUrl ? (
-                          <a
-                            href={liveUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-400 hover:text-emerald-300 transition-colors underline underline-offset-4 truncate max-w-[280px]"
-                          >
-                            <Globe className="h-3.5 w-3.5 shrink-0" />
-                            <span className="truncate">{liveUrl}</span>
-                            <ExternalLink className="h-3 w-3 shrink-0" />
-                          </a>
-                        ) : (
-                          <span className="text-xs font-mono text-zinc-500">Domain pending provisioning...</span>
-                        )}
-
-                        <span className="text-[10px] font-mono text-zinc-500">
-                          {new Date(app.created_at).toLocaleDateString()}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
+                          <td className="p-4 text-right">
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                onClick={() => handleViewLogs(app)}
+                                className="btn-brutalist px-2.5 py-1 text-[10px]"
+                                title="View container logs"
+                              >
+                                [ LOGS ]
+                              </button>
+                              <button
+                                onClick={() => handleRestartApp(app.id)}
+                                className="btn-brutalist px-2.5 py-1 text-[10px]"
+                                title="Restart container"
+                              >
+                                [ RESTART ]
+                              </button>
+                              <button
+                                onClick={() => (isRunning ? handleStopApp(app.id) : apiDeployApp(app.id).then(loadDashboardData))}
+                                className="btn-brutalist px-2.5 py-1 text-[10px]"
+                              >
+                                {isRunning ? '[ STOP ]' : '[ WAKE ]'}
+                              </button>
+                              <button
+                                onClick={() => handleDeleteApp(app.id, app.name)}
+                                className="btn-brutalist px-2.5 py-1 text-[10px] text-muted hover:text-vermilion hover:border-vermilion"
+                                title="Delete container"
+                              >
+                                [ × ]
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
         )}
 
-        {/* ========================================================================= */}
-        {/* TAB 2: DATABASES */}
-        {/* ========================================================================= */}
+        {/* ============================================================== */}
+        {/* TAB 02: DATABASES                                              */}
+        {/* ============================================================== */}
         {activeTab === 'databases' && (
           <div className="space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-zinc-900 pb-4">
-              <div>
-                <h1 className="text-lg font-semibold tracking-tight text-white">Managed Databases</h1>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Production-ready PostgreSQL, Redis, and MySQL with instant connection strings.
-                </p>
-              </div>
-
-              <button
-                onClick={() => {
-                  setShowDbModal(true);
-                  setDbError(null);
-                  setCreatedDbResult(null);
-                }}
-                disabled={!isUnlimitedDbs && currentDbsCount >= maxDbs}
-                className="cta-glow flex items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black transition-all hover:bg-zinc-200 disabled:opacity-40 disabled:pointer-events-none"
-              >
-                <Plus className="h-4 w-4" /> Create Database
-              </button>
+            <div className="flex items-center justify-between hud-micro text-muted">
+              <span>MANAGED POSTGRESQL &amp; REDIS CLUSTERS</span>
+              <span>SLOTS AVAILABLE: {dbsLeft}</span>
             </div>
 
             {databases.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-950/40 p-12 text-center">
-                <Database className="mx-auto h-10 w-10 text-zinc-600 mb-3" />
-                <h3 className="text-sm font-semibold text-white">No databases provisioned yet</h3>
-                <p className="mt-1 text-xs text-zinc-400 max-w-sm mx-auto">
-                  Spin up a managed PostgreSQL 16 or Redis 7 database in 1 click and inject it into your apps.
+              <div className="border border-hairline bg-[#0A0A0A] p-12 text-center space-y-4">
+                <div className="hud-micro text-vermilion font-bold">[ NO MANAGED DATABASES ]</div>
+                <h3 className="font-display font-bold text-xl uppercase text-foreground">
+                  Zero active database clusters
+                </h3>
+                <p className="hud-micro text-muted max-w-md mx-auto normal-case text-xs">
+                  Spin up an isolated PostgreSQL 16 or Redis 7 instance with high-speed NVMe storage.
                 </p>
-                <div className="mt-6 flex justify-center">
-                  <button
-                    onClick={() => setShowDbModal(true)}
-                    className="flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors"
-                  >
-                    <Plus className="h-4 w-4" /> Create Database Now
-                  </button>
-                </div>
+                <button
+                  onClick={() => setShowDbModal(true)}
+                  className="btn-brutalist-vermilion px-5 py-2.5 text-xs font-bold mt-2"
+                >
+                  [ PROVISION FIRST DATABASE ]
+                </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                {databases.map((db) => {
-                  const isRunning = db.state === 'running' || db.state === 'created';
-                  const connString = `${db.engine}://${db.db_username}:[PASSWORD]@${db.internal_hostname}:${db.internal_port}/${db.db_name}`;
+              <div className="border border-hairline overflow-x-auto">
+                <table className="w-full text-left font-mono border-collapse min-w-[760px]">
+                  <thead>
+                    <tr className="border-b border-hairline bg-[#0E0E0E] hud-micro text-muted">
+                      <th className="p-4 font-semibold">INSTANCE &amp; ENGINE</th>
+                      <th className="p-4 font-semibold">HOST &amp; PORT</th>
+                      <th className="p-4 font-semibold">MEMORY ENCLAVE</th>
+                      <th className="p-4 font-semibold">CONNECTION URI</th>
+                      <th className="p-4 font-semibold text-right">ACTIONS</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-hairline">
+                    {databases.map((db) => {
+                      const connUri = db.connection_url || `${db.engine}://${db.db_username || 'user'}:••••@${db.internal_hostname}:${db.internal_port}/${db.db_name}`;
+                      const isCopied = copiedId === db.id;
 
-                  return (
-                    <div
-                      key={db.id}
-                      className="rounded-xl border border-white/10 bg-zinc-950/80 p-5 shadow-lg backdrop-blur flex flex-col justify-between"
-                    >
-                      <div>
-                        <div className="flex items-start justify-between gap-3 mb-3">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <h3 className="text-base font-semibold text-white tracking-tight">{db.name}</h3>
-                              <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] font-mono uppercase tracking-wider text-zinc-300">
-                                {db.engine} {db.version}
-                              </span>
-                              <span
-                                className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-mono uppercase ${
-                                  isRunning
-                                    ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                                    : 'bg-zinc-800 text-zinc-400'
-                                }`}
-                              >
-                                <span
-                                  className={`h-1.5 w-1.5 rounded-full ${isRunning ? 'bg-emerald-400' : 'bg-zinc-500'}`}
-                                />
-                                {db.state}
-                              </span>
+                      return (
+                        <tr key={db.id} className="hover:bg-white/[0.02] transition-colors">
+                          <td className="p-4">
+                            <div className="font-bold text-foreground text-sm">
+                              {db.name}
                             </div>
-                            <p className="text-xs font-mono text-zinc-500 mt-1">Host: {db.internal_hostname}</p>
-                          </div>
+                            <div className="hud-micro text-vermilion text-[10px] mt-0.5 uppercase">
+                              {db.engine} v{db.version}
+                            </div>
+                          </td>
 
-                          <div className="flex items-center gap-1.5">
-                            {db.state === 'running' ? (
+                          <td className="p-4 font-mono text-xs text-muted">
+                            <div className="text-foreground">{db.internal_hostname || 'localhost'}</div>
+                            <div className="text-[10px]">PORT {db.internal_port}</div>
+                          </td>
+
+                          <td className="p-4 font-mono text-xs text-muted">
+                            <div>{db.ram_limit_mb}MB RAM</div>
+                            <div className="text-[10px]">PERSISTENT NVME</div>
+                          </td>
+
+                          <td className="p-4 font-mono text-xs">
+                            <button
+                              onClick={() => handleCopy(db.connection_url || connUri, db.id)}
+                              className="btn-brutalist px-3 py-1 text-[10px] flex items-center gap-1.5"
+                            >
+                              <span>{isCopied ? '[ COPIED URI ]' : '[ COPY CONNECTION URI ]'}</span>
+                            </button>
+                          </td>
+
+                          <td className="p-4 text-right">
+                            <div className="flex items-center justify-end gap-2">
                               <button
-                                onClick={() => handleStopDb(db.id)}
-                                className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-amber-400 hover:border-zinc-700 transition-colors"
-                                title="Stop database"
+                                onClick={() => handleRestartDb(db.id)}
+                                className="btn-brutalist px-2.5 py-1 text-[10px]"
                               >
-                                <Square className="h-3.5 w-3.5" />
+                                [ RESTART ]
                               </button>
-                            ) : (
                               <button
-                                onClick={() => handleStartDb(db.id)}
-                                className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-emerald-400 hover:border-zinc-700 transition-colors"
-                                title="Start database"
+                                onClick={() => (db.state === 'running' ? handleStopDb(db.id) : handleStartDb(db.id))}
+                                className="btn-brutalist px-2.5 py-1 text-[10px]"
                               >
-                                <Play className="h-3.5 w-3.5" />
+                                {db.state === 'running' ? '[ STOP ]' : '[ START ]'}
                               </button>
-                            )}
-                            <button
-                              onClick={() => handleRestartDb(db.id)}
-                              className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700 transition-colors"
-                              title="Restart database"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              onClick={() => handleDeleteDb(db.id, db.name)}
-                              className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-red-400 hover:border-zinc-700 transition-colors"
-                              title="Delete database"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Connection URI Box */}
-                        <div className="rounded-lg bg-black/70 border border-zinc-800 p-3 mb-3">
-                          <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 mb-1.5">
-                            <span>Connection String</span>
-                            <button
-                              onClick={() => handleCopy(connString, db.id)}
-                              className="flex items-center gap-1 text-[11px] text-zinc-300 hover:text-white"
-                            >
-                              {copiedId === db.id ? (
-                                <>
-                                  <Check className="h-3 w-3 text-emerald-400" /> Copied!
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="h-3 w-3" /> Copy
-                                </>
-                              )}
-                            </button>
-                          </div>
-                          <div className="font-mono text-xs text-zinc-300 break-all select-all">{connString}</div>
-                        </div>
-
-                        {/* Parameters Table */}
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono text-zinc-400 bg-zinc-900/60 rounded-lg p-2.5 border border-zinc-800/80">
-                          <div>
-                            <span className="text-zinc-500 block">Database</span>
-                            <span className="text-zinc-200 truncate block">{db.db_name}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500 block">User</span>
-                            <span className="text-zinc-200 truncate block">{db.db_username}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500 block">Port</span>
-                            <span className="text-zinc-200 block">{db.internal_port}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500 block">RAM</span>
-                            <span className="text-zinc-200 block">{db.ram_limit_mb} MB</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="mt-4 pt-3 border-t border-zinc-900 flex justify-between items-center text-[11px] font-mono text-zinc-500">
-                        <span>Provisioned {new Date(db.created_at).toLocaleDateString()}</span>
-                        <span>Auto-backups: Enabled</span>
-                      </div>
-                    </div>
-                  );
-                })}
+                              <button
+                                onClick={() => handleDeleteDb(db.id, db.name)}
+                                className="btn-brutalist px-2.5 py-1 text-[10px] text-muted hover:text-vermilion hover:border-vermilion"
+                              >
+                                [ × ]
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
         )}
 
-        {/* ========================================================================= */}
-        {/* TAB 3: WALLET & CREDITS */}
-        {/* ========================================================================= */}
+        {/* ============================================================== */}
+        {/* TAB 03: WALLET & CREDITS                                       */}
+        {/* ============================================================== */}
         {activeTab === 'wallet' && (
-          <div className="space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-zinc-900 pb-4">
-              <div>
-                <h1 className="text-lg font-semibold tracking-tight text-white">Wallet & Usage Credits</h1>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Credits meter token-based computing, AI studio sessions, and long-running services (1 credit = $0.01).
-                </p>
-              </div>
-
-              <button
-                onClick={() => setShowWalletModal(true)}
-                className="cta-glow flex items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black transition-all hover:bg-zinc-200"
-              >
-                <Plus className="h-4 w-4" /> Top Up Credits
-              </button>
-            </div>
-
-            {/* Wallet Big Hero Card */}
-            <div className="rounded-2xl border border-white/10 bg-gradient-to-br from-zinc-900 to-black p-6 sm:p-8 relative overflow-hidden shadow-2xl">
-              <div className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-amber-500/10 blur-[90px]" />
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-6">
+          <div className="space-y-8">
+            {/* Balance Overview Card */}
+            <div className="border border-hairline bg-[#0A0A0A] p-6 sm:p-8">
+              <div className="hud-micro text-vermilion mb-1">// UNIFIED TOKEN LEDGER (1 CREDIT = $1.00 USD)</div>
+              <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-4">
                 <div>
-                  <span className="font-mono text-xs text-amber-400 flex items-center gap-1.5 mb-1">
-                    <Coins className="h-4 w-4" /> Blockhost Credits Wallet
-                  </span>
-                  <div className="flex items-baseline gap-3">
-                    <span className="text-4xl sm:text-5xl font-extrabold tracking-tight text-white">
-                      {(credits?.balance ?? user?.blockcoin_balance ?? 0).toLocaleString()}
-                    </span>
-                    <span className="font-mono text-base text-zinc-400">credits</span>
+                  <div className="font-display font-bold text-4xl sm:text-5xl text-foreground">
+                    {credits?.balance ?? user?.blockcoin_balance ?? 0}
                   </div>
-                  <p className="mt-1 text-sm font-mono text-zinc-400">
-                    USD Equivalent: <span className="text-white font-semibold">${((credits?.balance ?? user?.blockcoin_balance ?? 0) / 100).toFixed(2)} USD</span>
-                  </p>
+                  <div className="hud-micro text-muted mt-1">
+                    ESTIMATED VALUE: ~${credits?.usd_value != null ? Number(credits.usd_value).toFixed(2) : (credits?.balance != null ? Number(credits.balance).toFixed(2) : (user?.blockcoin_balance != null ? Number(user.blockcoin_balance).toFixed(2) : '0.00'))} USD
+                  </div>
                 </div>
 
-                <div className="space-y-2">
-                  <button
-                    onClick={() => setShowWalletModal(true)}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-white px-5 py-2.5 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors shadow"
-                  >
-                    <Plus className="h-4 w-4" /> Purchase Credit Pack
-                  </button>
-                  <p className="text-[11px] font-mono text-zinc-500 text-center">Instant top-up via Paddle checkout</p>
+                <div className="hud-micro text-muted text-xs max-w-sm normal-case">
+                  Tokens are universally shared across BlockHost Cloud compute, BlockHost Studio AI generation, and the `bh` CLI at a flat 1:1 rate ($1.00 per credit).
                 </div>
               </div>
             </div>
 
             {/* Credit Packs Grid */}
-            <div className="pt-4">
-              <h2 className="text-sm font-semibold text-white uppercase tracking-wider font-mono mb-4">
-                Available Credit Packs
-              </h2>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {creditPacks.map((pack) => (
-                  <div
-                    key={pack.id}
-                    className="rounded-xl border border-white/10 bg-zinc-950/80 p-5 flex flex-col justify-between hover:border-zinc-700 transition-colors"
-                  >
+            <div>
+              <div className="hud-micro text-muted mb-4">// SELECT REPLENISHMENT BUNDLE (1 CREDIT = $1.00 USD)</div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                {[
+                  { id: 'starter', credits: 10, usd: 10, tag: 'STARTER // 1:1 PARITY' },
+                  { id: 'growth', credits: 55, usd: 50, tag: 'MOST POPULAR // +5 BONUS ($55 VALUE)' },
+                  { id: 'scale', credits: 120, usd: 100, tag: 'HIGH VELOCITY // +20 BONUS ($120 VALUE)' },
+                ].map((pack) => (
+                  <div key={pack.id} className="border border-hairline bg-[#0E0E0E] p-6 flex flex-col justify-between space-y-6">
                     <div>
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="font-mono text-xs uppercase tracking-wider text-zinc-400">{pack.id} Pack</span>
-                        <span className="rounded bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-400">
-                          {pack.credits >= 10000 ? '20% Bonus' : pack.credits >= 5000 ? '10% Bonus' : 'Standard'}
-                        </span>
+                      <div className="hud-micro text-vermilion text-[10px]">{pack.tag}</div>
+                      <div className="font-display font-bold text-3xl text-foreground mt-2">
+                        {pack.credits.toLocaleString()} CREDITS
                       </div>
-                      <div className="text-2xl font-bold text-white tracking-tight">
-                        {pack.credits.toLocaleString()} <span className="text-xs font-normal text-zinc-400">credits</span>
+                      <div className="hud-micro text-muted text-xs mt-1">
+                        ${pack.usd} USD FLAT RATE (${(pack.credits / pack.usd).toFixed(2)}x VALUE // 1 CREDIT = $1 USD)
                       </div>
-                      <div className="text-lg font-mono text-zinc-200 mt-1">${pack.usd} USD</div>
-                      <p className="text-xs text-zinc-500 mt-2">
-                        Includes compute, LLM token requests, and bandwidth allocation.
-                      </p>
                     </div>
 
                     <button
-                      onClick={() => setShowWalletModal(true)}
-                      className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 py-2 text-xs font-medium text-white hover:bg-zinc-800 transition-colors"
+                      onClick={() => handleBuyPack(pack.id)}
+                      className="w-full btn-brutalist-vermilion py-2.5 text-xs font-bold"
                     >
-                      Buy Pack <ArrowRight className="h-3.5 w-3.5" />
+                      [ ACQUIRE PACK // ${pack.usd} ]
                     </button>
                   </div>
                 ))}
@@ -1099,633 +847,374 @@ export default function DashboardPage() {
           </div>
         )}
 
-        {/* ========================================================================= */}
-        {/* TAB 4: PLAN & LIMITS */}
-        {/* ========================================================================= */}
+        {/* ============================================================== */}
+        {/* TAB 04: QUOTAS & SPECS                                         */}
+        {/* ============================================================== */}
         {activeTab === 'limits' && (
           <div className="space-y-6">
-            <div className="border-b border-zinc-900 pb-4">
-              <h1 className="text-lg font-semibold tracking-tight text-white">Platform Plan & Entitlements</h1>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Overview of your current resource caps, publish limits, and cloud compute capacity.
-              </p>
-            </div>
+            <div className="border border-hairline bg-[#0A0A0A] p-6 sm:p-8">
+              <div className="hud-micro text-vermilion mb-1">// HARDWARE QUOTAS &amp; ENCLAVE SPECS</div>
+              <h3 className="font-display font-bold text-2xl text-foreground uppercase">
+                Active Subscription Plan: {subData?.plan?.name || 'BUILDER TIER'}
+              </h3>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Entitlements Table */}
-              <div className="rounded-xl border border-white/10 bg-zinc-950/80 p-6 space-y-4">
-                <h3 className="text-sm font-semibold text-white uppercase tracking-wider font-mono">
-                  Resource Allowances
-                </h3>
-                <div className="divide-y divide-zinc-900 text-xs font-mono">
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-zinc-400">Max Published Apps:</span>
-                    <span className="text-white font-semibold">
-                      {isUnlimitedApps ? 'Unlimited' : `${maxApps} apps (${appsLeft} apps left)`}
-                    </span>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mt-8 pt-6 border-t border-hairline">
+                <div>
+                  <div className="hud-micro text-muted">RAM LIMIT PER MICROVM</div>
+                  <div className="font-display font-bold text-2xl text-foreground mt-1">
+                    {subData?.entitlements?.max_ram_mb_per_app || 4096} MB
                   </div>
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-zinc-400">Max Managed Databases:</span>
-                    <span className="text-white font-semibold">
-                      {isUnlimitedDbs ? 'Unlimited' : `${maxDbs} databases (${dbsLeft} left)`}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-zinc-400">Max RAM Per App:</span>
-                    <span className="text-white">{subData?.entitlements?.max_ram_mb_per_app ?? 1024} MB</span>
-                  </div>
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-zinc-400">Max CPU Cores Per App:</span>
-                    <span className="text-white">{subData?.entitlements?.max_cpu_per_app ?? 1.0} vCPU</span>
-                  </div>
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-zinc-400">Storage Per App:</span>
-                    <span className="text-white">
-                      {(subData?.entitlements?.max_storage_mb_per_app ?? 5120) / 1024} GB NVMe
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-zinc-400">Custom Domains:</span>
-                    <span className={subData?.entitlements?.custom_domains ? 'text-emerald-400' : 'text-zinc-500'}>
-                      {subData?.entitlements?.custom_domains ? 'Supported' : 'Pro only (blockhost subdomain default)'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-zinc-400">Auto-sleep Policy:</span>
-                    <span className="text-zinc-300">
-                      {subData?.entitlements?.auto_sleep_minutes
-                        ? `Sleep after ${subData.entitlements.auto_sleep_minutes}m idle`
-                        : 'Cold-start prevention (always on)'}
-                    </span>
-                  </div>
+                  <div className="hud-micro text-muted text-[10px] mt-0.5">DEDICATED HOST RAM</div>
                 </div>
-              </div>
-
-              {/* Usage Summary */}
-              <div className="rounded-xl border border-white/10 bg-zinc-950/80 p-6 space-y-4">
-                <h3 className="text-sm font-semibold text-white uppercase tracking-wider font-mono">
-                  Monthly Metered Consumption
-                </h3>
-                <div className="space-y-4 pt-2">
-                  <div>
-                    <div className="flex justify-between text-xs font-mono mb-1.5">
-                      <span className="text-zinc-400">Compute Hours</span>
-                      <span className="text-white">
-                        {subData?.usage?.compute_gb_hr?.used?.toFixed(1) ?? '0.0'} / {subData?.usage?.compute_gb_hr?.included ?? 150} GB-hr
-                      </span>
-                    </div>
-                    <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
-                      <div
-                        className="h-full bg-blue-500 rounded-full"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            ((subData?.usage?.compute_gb_hr?.used ?? 0) / (subData?.usage?.compute_gb_hr?.included || 1)) * 100
-                          )}%`,
-                        }}
-                      />
-                    </div>
+                <div>
+                  <div className="hud-micro text-muted">COMPUTE TIME INCLUDED</div>
+                  <div className="font-display font-bold text-2xl text-foreground mt-1">
+                    {subData?.entitlements?.included_compute_gb_hr || 750} GB-HRS
                   </div>
-
-                  <div>
-                    <div className="flex justify-between text-xs font-mono mb-1.5">
-                      <span className="text-zinc-400">Egress Bandwidth</span>
-                      <span className="text-white">
-                        {subData?.usage?.bandwidth_gb?.used?.toFixed(1) ?? '0.0'} / {subData?.usage?.bandwidth_gb?.included ?? 50} GB
-                      </span>
-                    </div>
-                    <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
-                      <div
-                        className="h-full bg-emerald-500 rounded-full"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            ((subData?.usage?.bandwidth_gb?.used ?? 0) / (subData?.usage?.bandwidth_gb?.included || 1)) * 100
-                          )}%`,
-                        }}
-                      />
-                    </div>
+                  <div className="hud-micro text-muted text-[10px] mt-0.5">MONTHLY ROLLING POOL</div>
+                </div>
+                <div>
+                  <div className="hud-micro text-muted">BANDWIDTH EGRESS</div>
+                  <div className="font-display font-bold text-2xl text-foreground mt-1">
+                    {subData?.entitlements?.included_bandwidth_gb || 100} GB
                   </div>
-
-                  <div className="rounded-lg border border-zinc-800 bg-black/60 p-4 mt-6">
-                    <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="text-zinc-400">Need more apps or dedicated compute?</span>
-                      <span className="font-semibold text-white">Upgrade to Pro</span>
-                    </div>
-                    <p className="mt-1 text-[11px] text-zinc-500">
-                      Pro unlocks 25 apps, 10 databases, custom domains, and cold start prevention.
-                    </p>
-                  </div>
+                  <div className="hud-micro text-muted text-[10px] mt-0.5">GLOBAL ANYCAST INGRESS</div>
                 </div>
               </div>
             </div>
           </div>
         )}
-      </main>
+      </div>
 
-      {/* ========================================================================= */}
-      {/* MODAL: DEPLOY APP */}
-      {/* ========================================================================= */}
-      <AnimatePresence>
-        {showDeployModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="relative w-full max-w-lg rounded-2xl border border-white/10 bg-zinc-950 p-6 shadow-2xl overflow-hidden"
-            >
-              <div className="flex items-center justify-between border-b border-zinc-900 pb-3 mb-4">
-                <div className="flex items-center gap-2">
-                  <Rocket className="h-5 w-5 text-white" />
-                  <h3 className="text-base font-semibold text-white">Deploy New Application</h3>
-                </div>
-                <button
-                  onClick={() => setShowDeployModal(false)}
-                  className="rounded-md p-1 text-zinc-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+      {/* ============================================================== */}
+      {/* MODAL 01: CREATE APPLICATION                                   */}
+      {/* ============================================================== */}
+      {showDeployModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="w-full max-w-lg border border-hairline bg-[#0C0C0C] p-6 sm:p-8 space-y-6">
+            <div className="flex items-center justify-between border-b border-hairline pb-4">
+              <div>
+                <div className="hud-micro text-vermilion">// INITIALIZE NEW RUNTIME</div>
+                <h3 className="font-display font-bold text-xl uppercase text-foreground">
+                  Deploy Application
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowDeployModal(false)}
+                className="hud-micro text-muted hover:text-foreground"
+              >
+                [ CLOSE × ]
+              </button>
+            </div>
+
+            {appError && (
+              <div className="p-3 border border-vermilion bg-vermilion/10 text-vermilion hud-micro font-bold">
+                [ ERROR ]: {appError}
+              </div>
+            )}
+
+            <form onSubmit={handleCreateApp} className="space-y-4">
+              <div>
+                <label className="block hud-micro text-muted mb-1 font-bold">
+                  APPLICATION IDENTIFIER
+                </label>
+                <input
+                  type="text"
+                  value={appName}
+                  onChange={(e) => setAppName(e.target.value)}
+                  placeholder="my-fastapi-service"
+                  required
+                  className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none font-mono"
+                />
               </div>
 
-              {appError && (
-                <div className="mb-4 rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-300 flex items-center gap-2">
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>{appError}</span>
+              <div>
+                <label className="block hud-micro text-muted mb-1 font-bold">
+                  INGESTION SOURCE TYPE
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['preset', 'github', 'docker'] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setSourceType(t)}
+                      className={`py-2 text-[10px] font-mono uppercase tracking-wider border transition-colors ${
+                        sourceType === t
+                          ? 'border-vermilion bg-[#1A1A1A] text-foreground font-bold'
+                          : 'border-hairline text-muted hover:text-foreground'
+                      }`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {sourceType === 'preset' && (
+                <div>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    SELECT RUNTIME TEMPLATE
+                  </label>
+                  <select
+                    value={selectedPreset}
+                    onChange={(e) => setSelectedPreset(e.target.value)}
+                    className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground focus:border-foreground focus:outline-none font-mono"
+                  >
+                    {Object.entries(PRESETS).map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {v.name} ({v.desc})
+                      </option>
+                    ))}
+                  </select>
                 </div>
               )}
 
-              <form onSubmit={handleCreateApp} className="space-y-4">
+              {sourceType === 'github' && (
                 <div>
-                  <label className="block text-xs font-mono text-zinc-400 mb-1">Application Name</label>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    GITHUB REPOSITORY URL
+                  </label>
+                  <input
+                    type="url"
+                    value={githubUrl}
+                    onChange={(e) => setGithubUrl(e.target.value)}
+                    placeholder="https://github.com/org/repo"
+                    className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none font-mono"
+                  />
+                </div>
+              )}
+
+              {sourceType === 'docker' && (
+                <div>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    DOCKER IMAGE REGISTRY TARGET
+                  </label>
                   <input
                     type="text"
-                    value={appName}
-                    onChange={(e) => setAppName(e.target.value)}
-                    placeholder="my-web-service"
+                    value={customImage}
+                    onChange={(e) => setCustomImage(e.target.value)}
+                    placeholder="python:3.12-slim"
+                    className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none font-mono"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3 pt-2">
+                <div>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    INTERNAL PORT
+                  </label>
+                  <input
+                    type="number"
+                    value={appPort}
+                    onChange={(e) => setAppPort(Number(e.target.value))}
+                    className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    ALLOCATED RAM (MB)
+                  </label>
+                  <input
+                    type="number"
+                    value={appRam}
+                    onChange={(e) => setAppRam(Number(e.target.value))}
+                    className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-4 flex items-center justify-end gap-3 border-t border-hairline">
+                <button
+                  type="button"
+                  onClick={() => setShowDeployModal(false)}
+                  className="btn-brutalist px-4 py-2 text-xs"
+                >
+                  [ CANCEL ]
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingApp}
+                  className="btn-brutalist-vermilion px-5 py-2 text-xs font-bold"
+                >
+                  {creatingApp ? '[ DEPLOYING... ]' : '[ INITIATE DEPLOY ]'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* MODAL 02: CREATE DATABASE                                      */}
+      {/* ============================================================== */}
+      {showDbModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="w-full max-w-lg border border-hairline bg-[#0C0C0C] p-6 sm:p-8 space-y-6">
+            <div className="flex items-center justify-between border-b border-hairline pb-4">
+              <div>
+                <div className="hud-micro text-vermilion">// PROVISION STORAGE CLUSTER</div>
+                <h3 className="font-display font-bold text-xl uppercase text-foreground">
+                  New Database Instance
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowDbModal(false)}
+                className="hud-micro text-muted hover:text-foreground"
+              >
+                [ CLOSE × ]
+              </button>
+            </div>
+
+            {dbError && (
+              <div className="p-3 border border-vermilion bg-vermilion/10 text-vermilion hud-micro font-bold">
+                [ ERROR ]: {dbError}
+              </div>
+            )}
+
+            {createdDbResult ? (
+              <div className="space-y-4">
+                <div className="p-3 border border-hairline bg-white/5 text-foreground hud-micro font-bold">
+                  DATABASE PROVISIONED SUCCESSFULLY
+                </div>
+                <div className="hud-micro text-muted">CONNECTION STRING:</div>
+                <div className="p-3 bg-black border border-hairline text-xs font-mono break-all text-vermilion">
+                  {createdDbResult.connection_url}
+                </div>
+                <button
+                  onClick={() => handleCopy(createdDbResult.connection_url, 'created-db')}
+                  className="btn-brutalist px-4 py-2 text-xs w-full"
+                >
+                  {copiedId === 'created-db' ? '[ COPIED ]' : '[ COPY CONNECTION STRING ]'}
+                </button>
+                <button
+                  onClick={() => setShowDbModal(false)}
+                  className="btn-brutalist-vermilion px-4 py-2 text-xs w-full"
+                >
+                  [ DONE ]
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleCreateDb} className="space-y-4">
+                <div>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    DATABASE IDENTIFIER
+                  </label>
+                  <input
+                    type="text"
+                    value={dbName}
+                    onChange={(e) => setDbName(e.target.value)}
+                    placeholder="production-db"
                     required
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-zinc-500 focus:outline-none"
+                    className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none font-mono"
                   />
                 </div>
 
-                {/* Source Selection Mode */}
                 <div>
-                  <label className="block text-xs font-mono text-zinc-400 mb-1.5">Deployment Source</label>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    DATABASE ENGINE
+                  </label>
                   <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSourceType('preset')}
-                      className={`py-2 px-3 rounded-lg border text-xs font-mono transition-colors ${
-                        sourceType === 'preset'
-                          ? 'border-white bg-white/10 text-white font-medium'
-                          : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700'
-                      }`}
-                    >
-                      Presets
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSourceType('docker')}
-                      className={`py-2 px-3 rounded-lg border text-xs font-mono transition-colors ${
-                        sourceType === 'docker'
-                          ? 'border-white bg-white/10 text-white font-medium'
-                          : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700'
-                      }`}
-                    >
-                      Docker Image
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSourceType('github')}
-                      className={`py-2 px-3 rounded-lg border text-xs font-mono transition-colors ${
-                        sourceType === 'github'
-                          ? 'border-white bg-white/10 text-white font-medium'
-                          : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700'
-                      }`}
-                    >
-                      GitHub Repo
-                    </button>
-                  </div>
-                </div>
-
-                {/* Presets dropdown */}
-                {sourceType === 'preset' && (
-                  <div className="space-y-2">
-                    {Object.entries(PRESETS).map(([key, item]) => (
-                      <div
-                        key={key}
-                        onClick={() => {
-                          setSelectedPreset(key);
-                          setAppPort(item.port);
-                        }}
-                        className={`p-3 rounded-lg border cursor-pointer transition-all ${
-                          selectedPreset === key
-                            ? 'border-white/40 bg-white/5'
-                            : 'border-zinc-800 bg-zinc-900/50 hover:border-zinc-700'
+                    {(['postgresql', 'redis', 'mysql'] as const).map((eng) => (
+                      <button
+                        key={eng}
+                        type="button"
+                        onClick={() => setDbEngine(eng)}
+                        className={`py-2 text-[10px] font-mono uppercase tracking-wider border transition-colors ${
+                          dbEngine === eng
+                            ? 'border-vermilion bg-[#1A1A1A] text-foreground font-bold'
+                            : 'border-hairline text-muted hover:text-foreground'
                         }`}
                       >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-white">{item.name}</span>
-                          <span className="font-mono text-[10px] text-zinc-400">Port {item.port}</span>
-                        </div>
-                        <p className="text-[11px] text-zinc-400 mt-0.5">{item.desc}</p>
-                      </div>
+                        {eng}
+                      </button>
                     ))}
-                  </div>
-                )}
-
-                {/* Custom Docker image input */}
-                {sourceType === 'docker' && (
-                  <div>
-                    <label className="block text-xs font-mono text-zinc-400 mb-1">Image Tag</label>
-                    <input
-                      type="text"
-                      value={customImage}
-                      onChange={(e) => setCustomImage(e.target.value)}
-                      placeholder="e.g. python:3.11-slim or kennethreitz/httpbin"
-                      required
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-zinc-500 focus:outline-none font-mono"
-                    />
-                  </div>
-                )}
-
-                {/* GitHub input */}
-                {sourceType === 'github' && (
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-xs font-mono text-zinc-400 mb-1">Repository URL</label>
-                      <input
-                        type="url"
-                        value={githubUrl}
-                        onChange={(e) => setGithubUrl(e.target.value)}
-                        placeholder="https://github.com/username/my-app"
-                        required
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-zinc-500 focus:outline-none font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-mono text-zinc-400 mb-1">Branch</label>
-                      <input
-                        type="text"
-                        value={githubBranch}
-                        onChange={(e) => setGithubBranch(e.target.value)}
-                        placeholder="main"
-                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-zinc-500 focus:outline-none font-mono"
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* Port & Memory Settings */}
-                <div className="grid grid-cols-2 gap-3 pt-2">
-                  <div>
-                    <label className="block text-xs font-mono text-zinc-400 mb-1">Container Port</label>
-                    <input
-                      type="number"
-                      value={appPort}
-                      onChange={(e) => setAppPort(Number(e.target.value))}
-                      required
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white font-mono focus:border-zinc-500 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-mono text-zinc-400 mb-1">RAM Limit</label>
-                    <select
-                      value={appRam}
-                      onChange={(e) => setAppRam(Number(e.target.value))}
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white font-mono focus:border-zinc-500 focus:outline-none"
-                    >
-                      <option value={256}>256 MB</option>
-                      <option value={512}>512 MB (Standard)</option>
-                      <option value={1024}>1024 MB (1 GB)</option>
-                    </select>
                   </div>
                 </div>
 
-                <div className="pt-4 flex justify-end gap-2 border-t border-zinc-900">
+                <div>
+                  <label className="block hud-micro text-muted mb-1 font-bold">
+                    ALLOCATED RAM (MB)
+                  </label>
+                  <input
+                    type="number"
+                    value={dbRam}
+                    onChange={(e) => setDbRam(Number(e.target.value))}
+                    className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground font-mono"
+                  />
+                </div>
+
+                <div className="pt-4 flex items-center justify-end gap-3 border-t border-hairline">
                   <button
                     type="button"
-                    onClick={() => setShowDeployModal(false)}
-                    className="rounded-lg border border-zinc-800 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-900 transition-colors"
+                    onClick={() => setShowDbModal(false)}
+                    className="btn-brutalist px-4 py-2 text-xs"
                   >
-                    Cancel
+                    [ CANCEL ]
                   </button>
                   <button
                     type="submit"
-                    disabled={creatingApp}
-                    className="flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors disabled:opacity-50"
+                    disabled={creatingDb}
+                    className="btn-brutalist-vermilion px-5 py-2 text-xs font-bold"
                   >
-                    {creatingApp ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" /> Provisioning...
-                      </>
-                    ) : (
-                      <>
-                        Deploy Application <Rocket className="h-3.5 w-3.5" />
-                      </>
-                    )}
+                    {creatingDb ? '[ PROVISIONING... ]' : '[ PROVISION CLUSTER ]'}
                   </button>
                 </div>
               </form>
-            </motion.div>
+            )}
           </div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
 
-      {/* ========================================================================= */}
-      {/* MODAL: CREATE DATABASE */}
-      {/* ========================================================================= */}
-      <AnimatePresence>
-        {showDbModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="relative w-full max-w-lg rounded-2xl border border-white/10 bg-zinc-950 p-6 shadow-2xl overflow-hidden"
-            >
-              <div className="flex items-center justify-between border-b border-zinc-900 pb-3 mb-4">
-                <div className="flex items-center gap-2">
-                  <Database className="h-5 w-5 text-white" />
-                  <h3 className="text-base font-semibold text-white">Create Managed Database</h3>
-                </div>
-                <button
-                  onClick={() => setShowDbModal(false)}
-                  className="rounded-md p-1 text-zinc-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+      {/* ============================================================== */}
+      {/* MODAL 03: CONTAINER LOGS TERMINAL VIEWER                       */}
+      {/* ============================================================== */}
+      {logsModalApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+          <div className="w-full max-w-3xl border border-hairline bg-[#080808] p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-hairline pb-3">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 bg-vermilion inline-block" />
+                <span className="hud-micro text-foreground font-bold">
+                  CONTAINER STDOUT // {logsModalApp.name} (PID 1)
+                </span>
               </div>
+              <button
+                onClick={() => setLogsModalApp(null)}
+                className="hud-micro text-muted hover:text-foreground"
+              >
+                [ CLOSE × ]
+              </button>
+            </div>
 
-              {dbError && (
-                <div className="mb-4 rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-300 flex items-center gap-2">
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>{dbError}</span>
-                </div>
-              )}
-
-              {createdDbResult ? (
-                <div className="space-y-4">
-                  <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-4 text-xs text-emerald-300">
-                    <p className="font-semibold text-emerald-200">Database Created Successfully!</p>
-                    <p className="mt-1 text-[11px] text-zinc-400">
-                      Save your credentials below. The database password is only displayed once.
-                    </p>
-                  </div>
-
-                  <div className="space-y-2 text-xs font-mono">
-                    <div className="rounded-lg bg-black border border-zinc-800 p-3">
-                      <span className="text-zinc-500 block mb-1">Connection URL:</span>
-                      <span className="text-white break-all select-all font-semibold">
-                        {createdDbResult.connection_url}
-                      </span>
-                    </div>
-
-                    <div className="rounded-lg bg-black border border-zinc-800 p-3">
-                      <span className="text-zinc-500 block mb-1">Database Password:</span>
-                      <span className="text-amber-400 break-all select-all font-semibold">
-                        {createdDbResult.db_password}
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={() => {
-                      setShowDbModal(false);
-                      setCreatedDbResult(null);
-                    }}
-                    className="w-full rounded-lg bg-white py-2 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors"
-                  >
-                    Done & Close
-                  </button>
-                </div>
+            <div className="bg-black border border-hairline p-4 min-h-[300px] max-h-[460px] overflow-y-auto font-mono text-xs text-muted leading-relaxed space-y-1">
+              {loadingLogs ? (
+                <div className="text-vermilion">[ STREAMING HYPERVISOR BUFFER... ]</div>
+              ) : appLogs.length === 0 ? (
+                <div>No logs recorded yet.</div>
               ) : (
-                <form onSubmit={handleCreateDb} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-mono text-zinc-400 mb-1">Database Name</label>
-                    <input
-                      type="text"
-                      value={dbName}
-                      onChange={(e) => setDbName(e.target.value)}
-                      placeholder="production-db"
-                      required
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-zinc-500 focus:outline-none"
-                    />
+                appLogs.map((log, idx) => (
+                  <div key={idx} className="font-mono text-xs text-[#E0E0DC]">
+                    {log}
                   </div>
-
-                  <div>
-                    <label className="block text-xs font-mono text-zinc-400 mb-1.5">Engine</label>
-                    <div className="grid grid-cols-3 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setDbEngine('postgresql')}
-                        className={`p-3 rounded-lg border text-left transition-all ${
-                          dbEngine === 'postgresql'
-                            ? 'border-white bg-white/5 text-white'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700'
-                        }`}
-                      >
-                        <span className="text-xs font-bold block">PostgreSQL</span>
-                        <span className="text-[10px] text-zinc-500">v16 Engine</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDbEngine('redis')}
-                        className={`p-3 rounded-lg border text-left transition-all ${
-                          dbEngine === 'redis'
-                            ? 'border-white bg-white/5 text-white'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700'
-                        }`}
-                      >
-                        <span className="text-xs font-bold block">Redis</span>
-                        <span className="text-[10px] text-zinc-500">v7 Cache</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDbEngine('mysql')}
-                        className={`p-3 rounded-lg border text-left transition-all ${
-                          dbEngine === 'mysql'
-                            ? 'border-white bg-white/5 text-white'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700'
-                        }`}
-                      >
-                        <span className="text-xs font-bold block">MySQL</span>
-                        <span className="text-[10px] text-zinc-500">v8 Database</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-mono text-zinc-400 mb-1">RAM Limit</label>
-                    <select
-                      value={dbRam}
-                      onChange={(e) => setDbRam(Number(e.target.value))}
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-white font-mono focus:border-zinc-500 focus:outline-none"
-                    >
-                      <option value={256}>256 MB</option>
-                      <option value={512}>512 MB (Hobby Included)</option>
-                      <option value={1024}>1024 MB (1 GB)</option>
-                    </select>
-                  </div>
-
-                  <div className="pt-4 flex justify-end gap-2 border-t border-zinc-900">
-                    <button
-                      type="button"
-                      onClick={() => setShowDbModal(false)}
-                      className="rounded-lg border border-zinc-800 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-900 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={creatingDb}
-                      className="flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors disabled:opacity-50"
-                    >
-                      {creatingDb ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Provisioning DB...
-                        </>
-                      ) : (
-                        <>
-                          Create Database <Database className="h-3.5 w-3.5" />
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </form>
+                ))
               )}
-            </motion.div>
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-hairline">
+              <span className="hud-micro text-muted">
+                SOCKET STATUS: LIVE STREAMING // GVISOR ENCLAVE
+              </span>
+              <button
+                onClick={() => handleCopy(appLogs.join('\n'), 'logs')}
+                className="btn-brutalist px-3 py-1 text-[10px]"
+              >
+                {copiedId === 'logs' ? '[ COPIED LOGS ]' : '[ COPY ALL LOGS ]'}
+              </button>
+            </div>
           </div>
-        )}
-      </AnimatePresence>
-
-      {/* ========================================================================= */}
-      {/* MODAL: WALLET TOP UP */}
-      {/* ========================================================================= */}
-      <AnimatePresence>
-        {showWalletModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="relative w-full max-w-lg rounded-2xl border border-white/10 bg-zinc-950 p-6 shadow-2xl overflow-hidden"
-            >
-              <div className="flex items-center justify-between border-b border-zinc-900 pb-3 mb-4">
-                <div className="flex items-center gap-2">
-                  <Coins className="h-5 w-5 text-amber-400" />
-                  <h3 className="text-base font-semibold text-white">Purchase Credit Packs</h3>
-                </div>
-                <button
-                  onClick={() => setShowWalletModal(false)}
-                  className="rounded-md p-1 text-zinc-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="mb-4 rounded-lg bg-zinc-900/60 border border-zinc-800 p-3 text-xs text-zinc-300">
-                Current balance:{' '}
-                <span className="font-mono font-bold text-amber-400">
-                  {(credits?.balance ?? user?.blockcoin_balance ?? 0).toLocaleString()} credits
-                </span>{' '}
-                (${((credits?.balance ?? user?.blockcoin_balance ?? 0) / 100).toFixed(2)} USD).
-              </div>
-
-              <div className="space-y-3">
-                {creditPacks.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 hover:border-zinc-700 transition-colors"
-                  >
-                    <div>
-                      <span className="font-mono text-xs uppercase tracking-wider text-zinc-400">{p.id} Pack</span>
-                      <div className="text-lg font-bold text-white tracking-tight">
-                        {p.credits.toLocaleString()} credits
-                      </div>
-                      <span className="text-xs text-zinc-400 font-mono">${p.usd} USD</span>
-                    </div>
-
-                    <button
-                      onClick={() => {
-                        alert(
-                          `Checkout for ${p.credits} credits ($${p.usd}) initiated. In local dev mode, balance is pre-seeded with 5,000 credits.`
-                        );
-                        setShowWalletModal(false);
-                      }}
-                      className="rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors"
-                    >
-                      Buy Pack
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-6 flex justify-end">
-                <button
-                  onClick={() => setShowWalletModal(false)}
-                  className="rounded-lg border border-zinc-800 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-900 transition-colors"
-                >
-                  Close
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* ========================================================================= */}
-      {/* MODAL: APP LOGS */}
-      {/* ========================================================================= */}
-      <AnimatePresence>
-        {logsModalApp && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="relative w-full max-w-3xl rounded-2xl border border-white/10 bg-zinc-950 p-6 shadow-2xl flex flex-col max-h-[80vh]"
-            >
-              <div className="flex items-center justify-between border-b border-zinc-900 pb-3 mb-4">
-                <div className="flex items-center gap-2">
-                  <Terminal className="h-5 w-5 text-zinc-400" />
-                  <h3 className="text-base font-semibold text-white">
-                    Logs: <span className="font-mono text-zinc-300">{logsModalApp.name}</span>
-                  </h3>
-                </div>
-                <button
-                  onClick={() => setLogsModalApp(null)}
-                  className="rounded-md p-1 text-zinc-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto rounded-lg bg-black p-4 font-mono text-xs text-zinc-300 border border-zinc-800 leading-relaxed whitespace-pre-wrap">
-                {loadingLogs ? (
-                  <div className="flex items-center gap-2 text-zinc-500">
-                    <Loader2 className="h-4 w-4 animate-spin" /> Fetching container logs...
-                  </div>
-                ) : appLogs.length > 0 ? (
-                  appLogs.join('\n')
-                ) : (
-                  'No log output recorded yet.'
-                )}
-              </div>
-
-              <div className="mt-4 flex justify-between items-center text-xs font-mono text-zinc-500">
-                <span>Real-time container stdout/stderr</span>
-                <button
-                  onClick={() => setLogsModalApp(null)}
-                  className="rounded-lg bg-white px-4 py-1.5 text-xs font-semibold text-black hover:bg-zinc-200 transition-colors"
-                >
-                  Close
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
     </div>
   );
 }

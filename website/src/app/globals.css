@@ -3,90 +3,129 @@
 @tailwind utilities;
 
 :root {
-  --background: #0a0a0a;
-  --foreground: #f4f4f5;
+  --background: #060606;
+  --foreground: #F3F3EF;
+  --muted: #6E6E6A;
+  --vermilion: #E63900;
+  --hairline: rgba(243, 243, 239, 0.12);
 }
 
-body {
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  background-color: var(--background);
   color: var(--foreground);
-  background: var(--background);
-  font-family: var(--font-inter), -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--font-mono), monospace;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 
 ::selection {
-  background: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+  background: #E63900;
+  color: #F3F3EF;
 }
 
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 4px;
+  height: 4px;
 }
 ::-webkit-scrollbar-track {
-  background: #0a0a0a;
+  background: #060606;
 }
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
-  border-radius: 9999px;
+  background: #222222;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #52525b;
+  background: #E63900;
 }
 
-/* Dotted grid — the brand texture */
-.hero-grid {
-  background-image: radial-gradient(circle, rgba(82, 82, 91, 0.35) 1px, transparent 1px);
-  background-size: 22px 22px;
-  mask-image: radial-gradient(ellipse 90% 70% at 50% 0%, black 35%, transparent 100%);
-  -webkit-mask-image: radial-gradient(ellipse 90% 70% at 50% 0%, black 35%, transparent 100%);
+/* Hairline Grid & Rule */
+.border-hairline {
+  border-color: rgba(243, 243, 239, 0.12);
 }
 
-/* Dotted section separators */
-.dot-rule {
-  border-top: 1px dotted rgba(113, 113, 122, 0.45);
+.border-b-hairline {
+  border-bottom: 1px solid rgba(243, 243, 239, 0.12);
 }
 
-@keyframes cursor-blink {
-  0%, 49% { opacity: 1; }
-  50%, 100% { opacity: 0; }
-}
-.terminal-cursor {
-  animation: cursor-blink 1.1s step-end infinite;
+.border-t-hairline {
+  border-top: 1px solid rgba(243, 243, 239, 0.12);
 }
 
-/* Custom cursor takes over on precise pointers */
-@media (pointer: fine) {
-  body,
-  a,
-  button,
-  [role='button'],
-  [data-cursor='pointer'] {
-    cursor: none;
-  }
+.border-r-hairline {
+  border-right: 1px solid rgba(243, 243, 239, 0.12);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
-  }
+.border-l-hairline {
+  border-left: 1px solid rgba(243, 243, 239, 0.12);
 }
 
-/* White glow for the primary CTA */
-.cta-glow {
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.22),
-    0 0 28px -6px rgba(255, 255, 255, 0.4),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+/* Brutalist Button Invert */
+.btn-brutalist {
+  border: 1px solid rgba(243, 243, 239, 0.24);
+  background: transparent;
+  color: #F3F3EF;
+  transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+  font-family: var(--font-mono), monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
 }
-.cta-glow:hover {
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.4),
-    0 0 40px -4px rgba(255, 255, 255, 0.5),
-    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+
+.btn-brutalist:hover {
+  background: #F3F3EF;
+  color: #060606;
+  border-color: #F3F3EF;
+}
+
+.btn-brutalist-vermilion {
+  border: 1px solid #E63900;
+  background: #E63900;
+  color: #F3F3EF;
+  transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+  font-family: var(--font-mono), monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.btn-brutalist-vermilion:hover {
+  background: transparent;
+  color: #E63900;
+}
+
+/* Giant edge-to-edge bleed typography */
+.giant-display {
+  font-family: var(--font-display), sans-serif;
+  font-weight: 700;
+  font-size: clamp(4.5rem, 14.5vw, 18rem);
+  line-height: 0.84;
+  letter-spacing: -0.04em;
+  text-transform: uppercase;
+}
+
+.editorial-serif {
+  font-family: var(--font-serif), serif;
+  font-weight: 400;
+  font-size: clamp(2rem, 4.5vw, 4.5rem);
+  line-height: 1.05;
+}
+
+.hud-micro {
+  font-family: var(--font-mono), monospace;
+  font-size: 10px;
+  line-height: 1.4;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: #6E6E6A;
+}
+
+@keyframes pulse-vermilion {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+.pulse-vermilion {
+  animation: pulse-vermilion 1.6s ease-in-out infinite;
 }

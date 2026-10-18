@@ -24,7 +24,7 @@ from blockhost_backend.services.cloud.cloud_provider import get_cloud_provider
 from blockhost_backend.services.node_auth import generate_agent_token, hash_agent_token
 from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
 
-router = APIRouter(dependencies=[Depends(admin_rate_limit)], prefix="/api/admin", tags=["admin"])
+router = APIRouter(dependencies=[Depends(admin_rate_limit())], prefix="/api/admin", tags=["admin"])
 
 
 @router.get("/stats")
@@ -471,7 +471,7 @@ def admin_force_start_deployment(
     if not deployment:
         raise HTTPException(status_code=404, detail="Deployment not found")
         
-    deployment.state = DeploymentState.starting
+    deployment.state = DeploymentState.building
     db.commit()
     
     # We run this synchronously so it fails fast if agent is down, or we could use background tasks.

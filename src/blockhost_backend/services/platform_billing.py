@@ -584,10 +584,26 @@ def close_overdue_usage_periods(db: Session) -> dict[str, int]:
         if period.overage_amount <= 0:
             period.closed_at = utcnow()
             closed_free += 1
+            db.commit()
             continue
 
         user = db.get(User, period.user_id)
         sub = get_platform_subscription(db, period.user_id)
+        if sub is None:
+            sub = (
+                db.execute(
+                    select(BillingSubscription)
+                    .where(
+                        BillingSubscription.user_id == period.user_id,
+                        BillingSubscription.resource_type == "platform",
+                        BillingSubscription.provider_subscription_id.is_not(None),
+                    )
+                    .order_by(BillingSubscription.expires_at.desc())
+                    .limit(1)
+                )
+                .scalars()
+                .first()
+            )
         if (
             user is None
             or sub is None
@@ -603,6 +619,7 @@ def close_overdue_usage_periods(db: Session) -> dict[str, int]:
         if amount_cents < 1:
             period.closed_at = utcnow()
             closed_free += 1
+            db.commit()
             continue
 
         plan = db.get(PlatformPlan, sub.platform_plan_id) if sub.platform_plan_id else None
@@ -648,6 +665,7 @@ def close_overdue_usage_periods(db: Session) -> dict[str, int]:
 
         period.closed_at = utcnow()
         invoiced += 1
+        db.commit()
         logger.info(
             "Invoiced usage overage of %s %s for user %s (period %s)",
             period.overage_amount, currency, period.user_id, period.period_start,

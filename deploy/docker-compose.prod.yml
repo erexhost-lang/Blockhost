@@ -89,6 +89,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/blockhost
       REDIS_URL: redis://redis:6379/0
+      CADDY_ADMIN_URL: http://caddy:2019
       PRODUCTION_MODE: "true"
       LOG_FORMAT: "json"
     volumes:
@@ -124,6 +125,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://blockhost:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/blockhost
       REDIS_URL: redis://redis:6379/0
+      CADDY_ADMIN_URL: http://caddy:2019
       PRODUCTION_MODE: "true"
       LOG_FORMAT: "json"
     volumes:
@@ -136,6 +138,7 @@ services:
       migrate:
         condition: service_completed_successfully
     networks:
+      - frontend
       - backend
 
   caddy:

@@ -88,7 +88,10 @@ class Settings(BaseSettings):
     db_pool_recycle_seconds: int = 1800
 
     worker_agent_url: str = "http://localhost:9000"
-    worker_agent_token: str = "change-me-in-dev"
+    # Shared control-plane token for agents. No default: an empty value makes
+    # shared-token node auth fail closed until WORKER_AGENT_TOKEN is set
+    # explicitly (a committed default was effectively a public credential).
+    worker_agent_token: str = ""
     # Transport for control -> agent calls. Set agent_scheme=https once agents
     # run with AGENT_TLS_CERT/AGENT_TLS_KEY; agent_tls_ca is the private CA
     # bundle used to verify agent certificates ("" = system trust store).
@@ -140,6 +143,11 @@ class Settings(BaseSettings):
     # Packs without a configured price id are not purchasable (503 on checkout).
     credit_pack_price_ids: dict[str, str] = {}
 
+    # OpenRouter API Key Management & Provisioning
+    openrouter_management_key: str = ""
+    openrouter_api_key: str = ""
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
 
     # AWS S3 – world backup storage for durability & cross-node migration
     aws_access_key_id: str = ""
@@ -185,13 +193,17 @@ class Settings(BaseSettings):
     # Unauthenticated wake-proxy endpoint: strict per-IP ceiling so a bored
     # visitor (or bot) cannot keep suspended deployments churning on nodes.
     rate_limit_wake_per_minute: int = 10
+    # Minimum cooldown between deployments for the same app (in seconds)
+    rate_limit_deploy_cooldown_seconds: int = 120
 
     # Peers allowed to set X-Forwarded-For (the Caddy edge). XFF from any
     # other peer is ignored for rate-limit keying.
     trusted_proxy_ips: str = "127.0.0.1,::1"
 
-    # When false, nodes must be pre-registered by an admin before agents can connect.
-    allow_auto_node_registration: bool = True
+    # When false (default), nodes must be pre-registered by an admin before
+    # agents can connect. Auto-registration plus any weak shared token lets an
+    # attacker approve their own node and intercept customer deployments.
+    allow_auto_node_registration: bool = False
 
     # None = auto (workers in API only when not production_mode).
     # Set false in production multi-worker deployments; run blockhost-worker separately.

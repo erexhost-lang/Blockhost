@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
+import re
 import uuid
 import httpx
 from datetime import datetime
@@ -97,7 +98,13 @@ def restore_backup(db_id: uuid.UUID, backup_id: str, db: Session = Depends(get_d
     node = db.get(Node, db_instance.node_id)
     if not node:
         raise HTTPException(status_code=400, detail="Database is not assigned to a node")
-        
+
+    # backup_id is interpolated into an S3 key; only accept the exact format
+    # trigger_backup generates (YYYYMMDD_HHMMSS.backup). Anything else could
+    # pivot the key into another database's backup prefix (audit H-8).
+    if not re.fullmatch(r"\d{8}_\d{6}\.backup", backup_id):
+        raise HTTPException(status_code=400, detail="Invalid backup id")
+
     settings = get_settings()
     s3_key = f"{_get_s3_prefix(db_id)}{backup_id}"
     

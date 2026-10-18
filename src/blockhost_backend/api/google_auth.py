@@ -106,12 +106,12 @@ def google_login(
                 db.add(
                     BlockcoinTransaction(
                         user_id=user.id,
-                        amount=100,
+                        amount=10,
                         reason=BlockcoinReason.referral,
                         meta={"referred_by": str(referred_by_id)},
                     )
                 )
-                user.blockcoin_balance += 100
+                user.blockcoin_balance += 10
 
             db.commit()
             db.refresh(user)

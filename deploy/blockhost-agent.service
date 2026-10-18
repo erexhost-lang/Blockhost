@@ -25,6 +25,7 @@ Restart=always
 RestartSec=5
 StartLimitIntervalSec=60
 StartLimitBurst=5
+OOMScoreAdjust=-900
 
 # --- Logging ---
 StandardOutput=journal

@@ -4,9 +4,11 @@ from typing import Any, List
 
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from blockhost_backend.api.deps import get_current_user, api_rate_limit
+from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import (
     AppDeployment,
@@ -20,6 +22,7 @@ from blockhost_backend.database.schema import (
     DeploymentRevision,
     RevisionTrigger,
 )
+from blockhost_backend.services.platform_billing import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.provisioning import provision_resource
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.agent_client import dispatch_task
@@ -141,7 +144,61 @@ def deploy_template(
     project = db.get(Project, payload.project_id)
     if not project or project.owner_id != user.id:
         raise HTTPException(status_code=404, detail="Project not found")
-        
+
+    # Billing gate — 1-click templates consume the same plan entitlements as
+    # regular deploys. Without this, free-tier users can provision unlimited
+    # apps/databases by going through the template path (audit C-4).
+    settings = get_settings()
+    if template.is_database and settings.require_billing_for_databases:
+        ent = get_entitlements(db, user.id)
+        max_dbs = int(ent["max_databases"])
+        if max_dbs >= 0:
+            owned_dbs = db.execute(
+                select(func.count())
+                .select_from(DatabaseInstance)
+                .join(DatabaseInstance.project)
+                .where(Project.owner_id == user.id)
+            ).scalar_one()
+            if owned_dbs >= max_dbs:
+                raise HTTPException(
+                    status_code=402,
+                    detail=f"Your plan allows {max_dbs} managed database(s). Upgrade to Pro for 10.",
+                )
+        if payload.ram_limit_mb > int(ent["max_ram_mb_per_app"]):
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {ent['max_ram_mb_per_app']} MB RAM per database. Upgrade to Pro for more.",
+            )
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
+    elif not template.is_database and settings.require_billing_for_apps:
+        ent = get_entitlements(db, user.id)
+        owned_apps = db.execute(
+            select(func.count()).select_from(AppDeployment).where(AppDeployment.owner_id == user.id)
+        ).scalar_one()
+        max_apps = int(ent["max_apps"])
+        if max_apps >= 0 and owned_apps >= max_apps:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows {max_apps} app(s). Upgrade to Pro for 25 apps.",
+            )
+        max_ram = int(ent["max_ram_mb_per_app"])
+        if payload.ram_limit_mb > max_ram:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_ram} MB RAM per app (requested {payload.ram_limit_mb}). Upgrade to Pro for 4 GB.",
+            )
+        max_cpu = float(ent["max_cpu_per_app"])
+        if payload.cpu_limit > max_cpu:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_cpu} vCPU per app (requested {payload.cpu_limit}). Upgrade to Pro for 2 vCPU.",
+            )
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
+
     node = select_best_node(db, required_ram_mb=payload.ram_limit_mb)
     if not node:
         raise HTTPException(status_code=503, detail="No capacity available")

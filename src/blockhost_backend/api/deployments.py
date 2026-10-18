@@ -17,10 +17,11 @@ from sqlalchemy.orm import Session
 from blockhost_backend.api.deps import get_current_user, authenticate_ws_user, upload_rate_limit
 from blockhost_backend.database.db import get_db
 from blockhost_backend.services.audit import record_audit
+from blockhost_backend.services.rate_limit import check_cooldown, get_cooldown_remaining
 from blockhost_backend.database.schema import (
     AppDeployment, CustomDomain, DomainStatus, DeploymentState, HealthStatus,
-    User, Node, DeploymentKind, SourceType, DeploymentRevision, RevisionTrigger,
-    BillingSubscription, BillingSubscriptionStatus,
+    User, Node, NodeState, NodeType, PlanTier, DeploymentKind, SourceType, DeploymentRevision, RevisionTrigger,
+    BillingSubscription, BillingSubscriptionStatus, Project, DatabaseInstance, DatabaseEngine,
 )
 import httpx
 from blockhost_backend.config.config_manager import get_settings, resolve_data_path
@@ -123,21 +124,55 @@ class DeploymentOut(BaseModel):
     @computed_field
     @property
     def default_domain(self) -> str | None:
+        import os
         from blockhost_backend.config.config_manager import get_settings
         from blockhost_backend.services.ingress import IngressService
-        return IngressService.default_app_domain(str(self.id), get_settings().public_app_base_domain)
+        settings = get_settings()
+        base = (settings.public_app_base_domain or os.getenv("PUBLIC_APP_BASE_DOMAIN") or os.getenv("BLOCKHOST_BASE_DOMAIN") or "").strip().strip(".")
+        if base and settings.production_mode:
+            return IngressService.default_app_domain(str(self.id), base)
+        if self.host_port:
+            ip = self.node_ip or "127.0.0.1"
+            if ip in ("127.0.0.1", "localhost", "0.0.0.0"):
+                return f"localhost:{self.host_port}"
+            return f"{ip}:{self.host_port}"
+        return f"{str(self.id)[:12]}.localhost"
 
     @computed_field
     @property
     def public_url(self) -> str | None:
+        import os
         from blockhost_backend.config.config_manager import get_settings
         from blockhost_backend.services.ingress import IngressService
-        url = IngressService.default_app_url(str(self.id), get_settings().public_app_base_domain)
-        if url:
-            return url
-        if self.node_ip and self.host_port:
-            return f"http://{self.node_ip}:{self.host_port}"
+        settings = get_settings()
+        base = (settings.public_app_base_domain or os.getenv("PUBLIC_APP_BASE_DOMAIN") or os.getenv("BLOCKHOST_BASE_DOMAIN") or "").strip().strip(".")
+        if base and settings.production_mode:
+            dom = IngressService.default_app_domain(str(self.id), base)
+            return f"https://{dom}" if dom else None
+        if self.host_port:
+            ip = self.node_ip or "127.0.0.1"
+            if ip in ("127.0.0.1", "localhost", "0.0.0.0"):
+                return f"http://localhost:{self.host_port}"
+            return f"http://{ip}:{self.host_port}"
+        if base and settings.production_mode:
+            dom = IngressService.default_app_domain(str(self.id), base)
+            return f"https://{dom}" if dom else None
         return None
+
+    @computed_field
+    @property
+    def webhook_url(self) -> str | None:
+        if not self.deploy_webhook_token:
+            return None
+        from blockhost_backend.config.config_manager import get_settings
+        settings = get_settings()
+        base = getattr(settings, "api_public_url", None) or (f"https://{settings.public_app_base_domain}" if settings.public_app_base_domain else "http://localhost:8000")
+        return f"{base.rstrip('/')}/api/apps/{self.id}/webhook?token={self.deploy_webhook_token}"
+
+    @computed_field
+    @property
+    def cooldown_remaining(self) -> int:
+        return get_cooldown_remaining(f"rl:deploy:{self.id}")
 
 class RevisionOut(BaseModel):
     model_config = {"from_attributes": True}
@@ -204,6 +239,165 @@ def list_deployments(user: User = Depends(get_current_user), db: Session = Depen
     ).scalars().all()
     return deployments
 
+
+def resolve_deployment_target(
+    user: User,
+    requested_ram_mb: int,
+    db: Session,
+    is_database: bool = False,
+) -> Node:
+    """Smart deployment router & plan quota enforcement.
+
+    Step A (Check Dedicated VPS first):
+      Query Node where owner_user_id == user.id and node_type == "DEDICATED_VPS" and status == "ONLINE".
+      If found: Route deployment directly to this user's VPS node! Only check that
+      node.allocated_ram_mb + requested_ram_mb <= node.total_ram_mb - 512 (reserve 512MB for OS/Caddy/Agent).
+      Allow unlimited apps and databases.
+
+    Step B (Fallback to Shared Pool for Hobby / Sandbox users):
+      - If user.plan == "SANDBOX": Enforce max 1 app, requested_ram_mb <= 256, and enable auto_sleep=True.
+      - If user.plan == "HOBBY": Enforce max 3 apps, max 1 Managed Postgres DB, and sum(user_apps_ram_mb) + requested_ram_mb <= 1536 (1.5GB total pool).
+      - Select the least-loaded ONLINE node where node_type == "SHARED_POOL" and owner_user_id IS NULL.
+    """
+    user_id = getattr(user, "id", None)
+
+    # Step A (Check Dedicated VPS first)
+    if user_id:
+        vps_node = db.execute(
+            select(Node).where(
+                Node.owner_user_id == user_id,
+                Node.node_type.in_([NodeType.DEDICATED_VPS, "DEDICATED_VPS"]),
+                Node.status.in_([NodeState.online, "online", "ONLINE"]),
+            )
+        ).scalars().first()
+
+        if vps_node:
+            total_ram = vps_node.total_ram_mb if vps_node.total_ram_mb > 0 else 8192
+            if vps_node.allocated_ram_mb + requested_ram_mb > total_ram - 512:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Insufficient RAM on dedicated VPS node: {vps_node.allocated_ram_mb}MB allocated + "
+                        f"{requested_ram_mb}MB requested exceeds {total_ram - 512}MB available (512MB reserved for OS/Caddy/Agent)."
+                    ),
+                )
+            vps_node._auto_sleep = False
+            return vps_node
+
+    # Step B (Fallback to Shared Pool for Hobby / Sandbox users)
+    raw_plan = getattr(user, "plan", None) or getattr(user, "plan_tier", "SANDBOX")
+    if hasattr(raw_plan, "value"):
+        raw_plan = raw_plan.value
+    plan_tier = str(raw_plan).upper()
+
+    enable_auto_sleep = False
+
+    if plan_tier in ("SANDBOX", "FREE"):
+        if is_database:
+            raise HTTPException(
+                status_code=403,
+                detail="Managed databases require a Hobby or Dedicated plan. Sandbox users cannot deploy databases.",
+            )
+        app_count = 0
+        if user_id:
+            app_count = db.execute(
+                select(func.count(AppDeployment.id)).where(
+                    AppDeployment.owner_id == user_id,
+                    AppDeployment.state != DeploymentState.stopped,
+                )
+            ).scalar() or 0
+
+        if not is_database and app_count >= 1:
+            raise HTTPException(
+                status_code=402,
+                detail="Sandbox plan limit reached (max 1 app). Upgrade to Hobby ($7) or Professional ($19).",
+            )
+        if requested_ram_mb > 256:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Sandbox plan allows maximum 256MB RAM per app (requested {requested_ram_mb}MB).",
+            )
+        enable_auto_sleep = True
+
+    elif plan_tier == "HOBBY":
+        app_count = 0
+        if user_id:
+            app_count = db.execute(
+                select(func.count(AppDeployment.id)).where(
+                    AppDeployment.owner_id == user_id,
+                    AppDeployment.state != DeploymentState.stopped,
+                )
+            ).scalar() or 0
+
+        if not is_database and app_count >= 3:
+            raise HTTPException(
+                status_code=402,
+                detail="Hobby plan limit reached (max 3 apps). Upgrade to Professional ($19).",
+            )
+
+        if is_database and user_id:
+            pg_count = db.execute(
+                select(func.count(DatabaseInstance.id))
+                .join(Project, DatabaseInstance.project_id == Project.id)
+                .where(
+                    Project.owner_id == user_id,
+                    DatabaseInstance.engine.in_([DatabaseEngine.postgresql, "postgresql", "postgres", "POSTGRES"]),
+                )
+            ).scalar() or 0
+            if pg_count >= 1:
+                raise HTTPException(
+                    status_code=402,
+                    detail="Hobby plan allows maximum 1 Managed Postgres DB. Upgrade to Professional.",
+                )
+
+        user_apps_ram = 0
+        if user_id:
+            user_apps_ram = db.execute(
+                select(func.coalesce(func.sum(AppDeployment.ram_limit_mb), 0)).where(
+                    AppDeployment.owner_id == user_id,
+                    AppDeployment.state.in_([DeploymentState.running, DeploymentState.building, DeploymentState.created]),
+                )
+            ).scalar() or 0
+
+        if user_apps_ram + requested_ram_mb > 1536:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Hobby plan RAM quota exceeded: currently using {user_apps_ram}MB + requested {requested_ram_mb}MB "
+                    f"exceeds 1536MB total pool limit. Upgrade to Professional."
+                ),
+            )
+
+    # Select least-loaded ONLINE node where node_type == SHARED_POOL and owner_user_id IS NULL
+    candidate_nodes = db.execute(
+        select(Node).where(
+            Node.status.in_([NodeState.online, "online", "ONLINE"]),
+            Node.node_type.in_([NodeType.SHARED_POOL, "SHARED_POOL"]),
+            Node.owner_user_id.is_(None),
+        ).order_by(Node.allocated_ram_mb.asc(), Node.used_ram_mb.asc())
+    ).scalars().all()
+    candidate_nodes = list(candidate_nodes)
+    candidate_nodes.sort(
+        key=lambda n: (getattr(n, "allocated_ram_mb", 0) or 0, getattr(n, "used_ram_mb", 0) or 0)
+    )
+
+    best_node = None
+    for n in candidate_nodes:
+        if n.total_ram_mb > 0 and (n.allocated_ram_mb + requested_ram_mb > n.total_ram_mb - 512):
+            continue
+        best_node = n
+        break
+
+    if not best_node:
+        if candidate_nodes:
+            best_node = candidate_nodes[0]
+        else:
+            raise HTTPException(status_code=503, detail="No capacity available in shared pool")
+
+    best_node._auto_sleep = enable_auto_sleep
+    return best_node
+
+
 @router.post("", response_model=DeploymentOut, status_code=status.HTTP_201_CREATED)
 def create_deployment(
     payload: CreateDeploymentRequest,
@@ -211,6 +405,11 @@ def create_deployment(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if payload.project_id is not None:
+        project = db.get(Project, payload.project_id)
+        if not project or project.owner_id != user.id:
+            raise HTTPException(status_code=404, detail="Project not found")
+
     # Billing gate — plan entitlements decide (Hobby = free default, Pro = platform sub).
     # REQUIRE_BILLING_FOR_APPS=false (local dev) bypasses plans and applies a flat cap.
     settings = get_settings()
@@ -246,9 +445,9 @@ def create_deployment(
             detail=f"App limit reached ({settings.max_apps_per_user}). Enable billing or raise MAX_APPS_PER_USER.",
         )
 
-    node = select_best_node(db, required_ram_mb=payload.ram_limit_mb)
-    if not node:
-        raise HTTPException(status_code=503, detail="No capacity available")
+    node = resolve_deployment_target(user, payload.ram_limit_mb, db)
+    node.allocated_ram_mb += payload.ram_limit_mb
+    is_auto_sleep = getattr(node, "_auto_sleep", False) or (getattr(user, "plan", "") == "SANDBOX")
 
     dep_id = uuid.uuid4()
     
@@ -308,6 +507,7 @@ def create_deployment(
         health_check_path=payload.health_check_path,
         startup_timeout_seconds=payload.startup_timeout_seconds,
         env_vars={},
+        auto_sleep=is_auto_sleep,
         deploy_webhook_token=uuid.uuid4().hex
     )
     db.add(dep)
@@ -406,6 +606,21 @@ def update_deployment(
     db: Session = Depends(get_db),
 ):
     dep = _get_deployment(db, deployment_id, user)
+    settings = get_settings()
+    if settings.require_billing_for_apps:
+        ent = get_entitlements(db, user.id)
+        max_ram = int(ent["max_ram_mb_per_app"])
+        if payload.ram_limit_mb is not None and payload.ram_limit_mb > max_ram:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_ram} MB RAM per app (requested {payload.ram_limit_mb}). Upgrade to Pro for 4 GB.",
+            )
+        max_cpu = float(ent["max_cpu_per_app"])
+        if payload.cpu_limit is not None and payload.cpu_limit > max_cpu:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_cpu} vCPU per app (requested {payload.cpu_limit}). Upgrade to Pro for 2 vCPU.",
+            )
     # Update mutable fields
     for field in ("name", "build_command", "start_command", "install_command",
                   "output_directory", "runtime_version", "health_check_path",
@@ -432,6 +647,19 @@ def restart_deployment(
     db: Session = Depends(get_db),
 ):
     dep = _get_deployment(db, deployment_id, user)
+    if dep.state == DeploymentState.building:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A deployment is already in progress for this application. Please wait for it to finish.",
+        )
+
+    settings = get_settings()
+    if settings.require_billing_for_apps:
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
+    check_cooldown(f"rl:deploy:{dep.id}", cooldown_seconds=settings.rate_limit_deploy_cooldown_seconds)
+
     dep.state = DeploymentState.building
 
     _deactivate_old_revisions(db, dep.id)
@@ -446,10 +674,9 @@ def restart_deployment(
     db.commit()
 
     if not dep.node_id:
-        node = select_best_node(db, required_ram_mb=dep.ram_limit_mb)
-        if not node:
-            raise HTTPException(status_code=503, detail="No capacity available")
+        node = resolve_deployment_target(user, dep.ram_limit_mb, db)
         dep.node_id = node.id
+        node.allocated_ram_mb += dep.ram_limit_mb
         db.commit()
 
     # Provision in the background so deploy clients (Trivia studio, Tiaga) get an
@@ -465,17 +692,26 @@ def stop_deployment(
     db: Session = Depends(get_db),
 ):
     dep = _get_deployment(db, deployment_id, user)
+    settings = get_settings()
     dep.state = DeploymentState.stopped
     db.commit()
     if dep.node_id:
         try:
             node = db.get(Node, dep.node_id)
             if node and node.ip_address:
-                settings = get_settings()
                 agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
                 httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
         except Exception as e:
             logger.error("Failed to stop deployment %s: %s", dep.id, e)
+    # Unregister default app domain route from Caddy
+    from blockhost_backend.services.ingress import IngressService, ingress_service
+    import asyncio
+    default_dom = IngressService.default_app_domain(str(dep.id), settings.public_app_base_domain)
+    if default_dom:
+        try:
+            asyncio.run(ingress_service.unregister_route(default_dom))
+        except Exception as e:
+            logger.warning("Failed to unregister default domain %s on stop: %s", default_dom, e)
     dep.state = DeploymentState.suspended
     db.commit()
     db.refresh(dep)
@@ -489,6 +725,17 @@ def rollback_deployment(
     db: Session = Depends(get_db),
 ):
     dep = _get_deployment(db, deployment_id, user)
+    if dep.state == DeploymentState.building:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A deployment is already in progress for this application. Please wait for it to finish.",
+        )
+
+    settings = get_settings()
+    if settings.require_billing_for_apps:
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
     
     target_revision = None
     if payload and payload.revision_id:
@@ -566,9 +813,15 @@ def delete_deployment(
             except Exception as e:
                 logger.warning("Failed to delete volume for deployment %s: %s", dep.id, e)
 
-    # 2. Unregister all custom domains from Caddy
-    from blockhost_backend.services.ingress import ingress_service
+    # 2. Unregister default domain and all custom domains from Caddy
+    from blockhost_backend.services.ingress import IngressService, ingress_service
     import asyncio
+    default_dom = IngressService.default_app_domain(str(dep.id), settings.public_app_base_domain)
+    if default_dom:
+        try:
+            asyncio.run(ingress_service.unregister_route(default_dom))
+        except Exception as e:
+            logger.warning("Failed to unregister default domain %s: %s", default_dom, e)
     domains = db.execute(
         select(CustomDomain).where(CustomDomain.deployment_id == dep.id)
     ).scalars().all()
@@ -591,7 +844,15 @@ def delete_deployment(
     except Exception as e:
         logger.warning("Failed to cancel billing for deployment %s: %s", dep.id, e)
 
-    # 4. Delete all revisions, domains, and the deployment itself (cascade handles revisions + domains)
+    # 4. Clean up archived source bundles
+    try:
+        source_uploads_dir = resolve_data_path(settings.source_uploads_dir)
+        for old_archive in source_uploads_dir.glob(f"{dep.id}*.tar.gz"):
+            old_archive.unlink(missing_ok=True)
+    except Exception as e:
+        logger.warning("Failed to clean up source uploads for deployment %s: %s", dep.id, e)
+
+    # 5. Delete all revisions, domains, and the deployment itself (cascade handles revisions + domains)
     record_audit(db, actor=user, action="deployment.delete", resource_type="app_deployment",
                  resource_id=str(dep.id), meta={"name": dep.name}, request=None)
     db.delete(dep)
@@ -641,14 +902,22 @@ def update_env_vars(
     deployment_id: uuid.UUID,
     env_vars: Dict[str, str],
     background_tasks: BackgroundTasks,
+    redeploy: bool = True,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     dep = _get_deployment(db, deployment_id, user)
+    settings = get_settings()
+    if settings.require_billing_for_apps:
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
+    
+    old_env = dep.env_vars or {}
     dep.env_vars = env_vars
     
     # Auto-redeploy when env vars change (like Render/Railway)
-    if dep.state == DeploymentState.running and dep.node_id:
+    if redeploy and old_env != env_vars and dep.state == DeploymentState.running and dep.node_id:
         dep.state = DeploymentState.building
         _deactivate_old_revisions(db, dep.id)
         revision = DeploymentRevision(
@@ -720,6 +989,8 @@ def get_deployment_logs(
         # Return build logs from the latest (or specified) revision
         if revision_id:
             rev = db.get(DeploymentRevision, revision_id)
+            if not rev or rev.deployment_id != dep.id:
+                raise HTTPException(status_code=404, detail="Revision not found")
         else:
             rev = db.execute(
                 select(DeploymentRevision).where(
@@ -840,7 +1111,7 @@ async def ws_deployment_logs_proxy(
         try:
             await websocket.send_json({"type": "error", "error": "Agent connection failed"})
             await websocket.close(code=1011, reason="Agent connection failed")
-        except:
+        except Exception:
             pass
 
 # ---------------------------------------------------------------------------
@@ -887,15 +1158,33 @@ async def github_webhook(
         
     if not dep.deploy_webhook_token:
         raise HTTPException(status_code=400, detail="Webhook not configured for this app")
-        
-    if token != dep.deploy_webhook_token:
-        raise HTTPException(status_code=401, detail="Invalid webhook token")
 
+    raw_body = await request.body()
+    hub_sig = request.headers.get("x-hub-signature-256", "").strip()
+    authenticated = False
+
+    if token and token == dep.deploy_webhook_token:
+        authenticated = True
+    elif hub_sig.startswith("sha256="):
+        import hmac
+        import hashlib
+        expected_sig = "sha256=" + hmac.new(
+            dep.deploy_webhook_token.encode("utf-8"),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        if hmac.compare_digest(hub_sig, expected_sig):
+            authenticated = True
+
+    if not authenticated:
+        raise HTTPException(status_code=401, detail="Invalid webhook token or signature")
+
+    import json
     try:
-        payload = await request.json()
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
     except Exception:
         payload = {}
-    
+
     # Check if this is a push event (GitHub sets x-github-event header, or we can just infer by ref)
     event_type = request.headers.get("x-github-event", "push")
     if event_type == "ping":

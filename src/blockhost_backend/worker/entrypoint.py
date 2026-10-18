@@ -34,7 +34,17 @@ def main() -> None:
             cmd = [sys.executable, "-m", "celery", "-A", "blockhost_backend.worker.celery_app", "beat", "--loglevel=info"]
         else:
             logger.info("Starting Celery worker...")
-            cmd = [sys.executable, "-m", "celery", "-A", "blockhost_backend.worker.celery_app", "worker", "--loglevel=info"]
+            cmd = [
+                sys.executable,
+                "-m",
+                "celery",
+                "-A",
+                "blockhost_backend.worker.celery_app",
+                "worker",
+                "-Q",
+                "provisioning,billing,maintenance",
+                "--loglevel=info",
+            ]
         try:
             subprocess.run(cmd, check=True)
         except KeyboardInterrupt:

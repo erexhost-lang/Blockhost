@@ -216,9 +216,25 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
         else:
             # Uploaded-source deployments: the control plane holds a .tar.gz saved by
             # POST /api/apps/{id}/source; stream it to the agent for build.
-            bundle_path = resolve_data_path(settings.source_uploads_dir) / f"{deployment.id}.tar.gz"
+            source_uploads_dir = resolve_data_path(settings.source_uploads_dir)
+            bundle_path = source_uploads_dir / f"{deployment.id}.tar.gz"
+            rev_bundle_path = (source_uploads_dir / f"{deployment.id}_{revision.id}.tar.gz") if revision else None
+
+            target_bundle = None
             if bundle_path.exists():
-                logger.info("Uploading source bundle for %s to node %s", deployment.id, node.id)
+                target_bundle = bundle_path
+                # Retain revision-keyed bundle archive for zero-friction rollback & migration
+                if rev_bundle_path:
+                    import shutil
+                    try:
+                        shutil.copy2(bundle_path, rev_bundle_path)
+                    except Exception as e:
+                        logger.warning("Could not archive revision bundle: %s", e)
+            elif rev_bundle_path and rev_bundle_path.exists():
+                target_bundle = rev_bundle_path
+
+            if target_bundle and target_bundle.exists():
+                logger.info("Uploading source bundle for %s to node %s (using %s)", deployment.id, node.id, target_bundle.name)
                 build_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-upload"
                 build_data = {
                     "deployment_kind": deployment.deployment_kind.value if deployment.deployment_kind else "xania",
@@ -229,12 +245,12 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                     "output_directory": deployment.output_directory or "",
                     "runtime_version": deployment.runtime_version or "",
                 }
-                with bundle_path.open("rb") as bundle_fh:
+                with target_bundle.open("rb") as bundle_fh:
                     with httpx.Client(timeout=60.0) as client:
                         resp = client.post(
                             build_url,
                             headers=agent_headers(node),
-                            files={"file": (bundle_path.name, bundle_fh, "application/gzip")},
+                            files={"file": (f"{deployment.id}.tar.gz", bundle_fh, "application/gzip")},
                             data=build_data,
                         )
                         resp.raise_for_status()
@@ -242,14 +258,54 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                 image_tag = _wait_for_agent_build(db, node, deployment, revision, settings, "Source upload")
                 deployment.docker_image = image_tag
                 db.commit()
-                # Bundle consumed; deleting keeps the control plane from silently
-                # rebuilding old source on later restarts/rollbacks.
+
+                # Clean transient unversioned upload, keeping revision archive
                 bundle_path.unlink(missing_ok=True)
+
+                # Prune older revision bundles keeping last 5
+                try:
+                    all_rev_files = sorted(source_uploads_dir.glob(f"{deployment.id}_*.tar.gz"), key=lambda p: p.stat().st_mtime)
+                    if len(all_rev_files) > 5:
+                        for old_p in all_rev_files[:-5]:
+                            old_p.unlink(missing_ok=True)
+                except Exception:
+                    pass
             elif (deployment.docker_image or "").startswith(("blockhost-upload-", "blockhost-pending-")):
                 raise RuntimeError(
                     "No source bundle uploaded for this deployment yet. Upload source before deploying."
                 )
-        # Step 2: Make HTTP call to Agent to start container
+
+        # Step 1.8: Pre-deploy database snapshot & migration guard
+        if deployment.project_id:
+            try:
+                from blockhost_backend.database.schema import DatabaseInstance
+                from blockhost_backend.services.migration_guards import (
+                    scan_archive_for_schema_changes,
+                    create_pre_deploy_database_snapshot,
+                )
+                db_inst = db.execute(
+                    select(DatabaseInstance).where(DatabaseInstance.project_id == deployment.project_id)
+                ).scalars().first()
+                if db_inst:
+                    # Scan source bundle if available for destructive migrations
+                    has_destructive = False
+                    if target_bundle and target_bundle.exists():
+                        has_destructive, warnings = scan_archive_for_schema_changes(target_bundle)
+                        if has_destructive:
+                            logger.warning(
+                                "Destructive schema migrations detected for app %s (db %s): %s",
+                                deployment.id,
+                                db_inst.id,
+                                warnings,
+                            )
+                    # Create atomic snapshot before container cutover
+                    snap_key = create_pre_deploy_database_snapshot(db, db_inst, tag=f"{deployment.id}")
+                    if snap_key:
+                        logger.info("Pre-deploy snapshot confirmed for %s: %s", deployment.id, snap_key)
+            except Exception as e:
+                logger.warning("Could not complete pre-deploy DB snapshot check for %s: %s", deployment.id, e)
+
+        # Step 2: Make HTTP call to Agent to start container (defer old container removal for blue/green zero-downtime)
         agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/start"
         
         logger.info("Sending start request to agent at %s for deployment %s", agent_url, deployment.id)
@@ -265,6 +321,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
             "storage_limit_mb": getattr(deployment, "storage_limit_mb", 5120),
             "project_id": str(deployment.project_id) if deployment.project_id else None,
             "health_check_path": deployment.health_check_path,
+            "cleanup_old": False,  # Blue/green: keep previous container until ingress cutover succeeds
         }
 
         with httpx.Client(timeout=300.0) as client: # Generous timeout for docker pull
@@ -315,6 +372,18 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                 asyncio.run(ingress_service.register_route(d.domain, node.ip_address, deployment.host_port))
             except Exception as e:
                 logger.warning("Failed to register dynamic route for domain %s: %s", d.domain, e)
+
+        # Step 5: Blue/Green cutover complete — clean up superseded containers on the node
+        try:
+            cleanup_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/cleanup-old"
+            with httpx.Client(timeout=15.0) as client:
+                client.post(
+                    cleanup_url,
+                    headers=agent_headers(node),
+                    json={"keep_container_id": deployment.container_id},
+                )
+        except Exception as e:
+            logger.warning("Post-cutover cleanup warning for %s: %s", deployment.id, e)
 
     except Exception as exc:
         logger.exception("Failed to provision app deployment %s", deployment_id)

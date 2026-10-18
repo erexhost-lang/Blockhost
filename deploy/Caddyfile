@@ -1,3 +1,7 @@
+{
+	admin 0.0.0.0:2019
+}
+
 # Domains come from deploy/.env via compose (caddy service environment).
 {$DOMAIN} {
 	encode zstd gzip

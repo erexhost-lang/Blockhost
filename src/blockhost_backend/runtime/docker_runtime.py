@@ -73,6 +73,22 @@ class DockerRuntime:
                     raise
         return network_name
 
+    def _supports_runsc(self) -> bool:
+        """Check if gVisor (runsc) runtime is installed and configured in Docker daemon."""
+        try:
+            info = self.client.info()
+            runtimes = info.get("Runtimes", {})
+            return "runsc" in runtimes
+        except Exception:
+            return False
+
+    def _supports_swap(self) -> bool:
+        """Check if host kernel / cgroup supports swap limiting."""
+        try:
+            return bool(self.client.info().get("SwapLimit", False))
+        except Exception:
+            return False
+
     def _find_containers(self, deployment_id: str) -> list[docker.models.containers.Container]:
         return self.client.containers.list(
             all=True,
@@ -122,6 +138,7 @@ class DockerRuntime:
         command: list[str] | str | None = None,
         network_aliases: list[str] | None = None,
         is_database: bool = False,
+        cleanup_old: bool = True,
     ) -> DeploymentStartResult:
         """Create and start a container for *deployment_id*."""
         old_containers = self._find_containers(deployment_id)
@@ -186,16 +203,22 @@ class DockerRuntime:
             run_kwargs.update({
                 "security_opt": ["no-new-privileges:true"],
                 "cap_drop": ["ALL"],
-                "cap_add": ["NET_BIND_SERVICE"],
+                "cap_add": ["NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID"],
                 "pids_limit": 256,
                 "mem_swappiness": 0,
                 "user": "1000:1000",
             })
+            if self._supports_swap():
+                run_kwargs["memswap_limit"] = f"{ram_limit_mb}m"
+            if self._supports_runsc():
+                run_kwargs["runtime"] = "runsc"
         else:
             run_kwargs.update({
                 "pids_limit": 512,
                 "mem_swappiness": 0,
             })
+            if self._supports_swap():
+                run_kwargs["memswap_limit"] = f"{ram_limit_mb * 2}m"
 
         if command:
             run_kwargs["command"] = command
@@ -232,17 +255,18 @@ class DockerRuntime:
         if health_check_path and host_port:
             self._wait_for_http_health(container, bind_address, host_port, health_check_path)
 
-        # Remove old containers after new one is confirmed running
-        for old_c in old_containers:
-            logger.info("Removing old container %s for deployment %s", old_c.name, deployment_id)
-            try:
-                old_c.stop(timeout=10)
-            except docker.errors.APIError:
-                pass
-            try:
-                old_c.remove(force=True)
-            except docker.errors.APIError:
-                pass
+        # Remove old containers after new one is confirmed running (unless deferred for blue/green zero-downtime cutover)
+        if cleanup_old:
+            for old_c in old_containers:
+                logger.info("Removing old container %s for deployment %s", old_c.name, deployment_id)
+                try:
+                    old_c.stop(timeout=10)
+                except docker.errors.APIError:
+                    pass
+                try:
+                    old_c.remove(force=True)
+                except docker.errors.APIError:
+                    pass
 
         logger.info(
             "Container %s running (id=%s, host_port=%s)",
@@ -256,6 +280,29 @@ class DockerRuntime:
             container_name=container_name,
             host_port=host_port or 0,
         )
+
+    def cleanup_old_containers(
+        self,
+        deployment_id: str,
+        keep_container_id: str | None = None,
+    ) -> list[str]:
+        """Stop and remove old containers for deployment_id except keep_container_id."""
+        containers = self._find_containers(deployment_id)
+        removed: list[str] = []
+        for c in containers:
+            if keep_container_id and (c.id == keep_container_id or c.short_id == keep_container_id):
+                continue
+            logger.info("Blue/green post-cutover: removing old container %s for deployment %s", c.name, deployment_id)
+            try:
+                c.stop(timeout=10)
+            except docker.errors.APIError:
+                pass
+            try:
+                c.remove(force=True)
+            except docker.errors.APIError:
+                pass
+            removed.append(c.name)
+        return removed
 
     def _wait_for_http_health(
         self,
@@ -408,6 +455,15 @@ class DockerRuntime:
         import json
         return json.dumps(command)
 
+    @staticmethod
+    def _run_sh(command: str) -> str:
+        # RUN in exec form with a JSON-encoded sh -c payload. JSON-escaping
+        # keeps the entire command (newlines included) inside one instruction,
+        # so a tenant-supplied command cannot inject additional Dockerfile
+        # instructions such as FROM, RUN or ENV.
+        import json
+        return f"RUN [\"sh\", \"-c\", {json.dumps(command)}]"
+
     def _write_generated_dockerfile(
         self,
         build_dir: "Path",
@@ -420,6 +476,15 @@ class DockerRuntime:
         output_directory: str | None,
         runtime_version: str | None,
     ) -> None:
+        import re
+
+        if runtime_version and not re.fullmatch(r"[A-Za-z0-9._-]+", str(runtime_version)):
+            raise ValueError("Invalid runtime_version")
+        if output_directory:
+            out_str = str(output_directory)
+            if any(c in out_str for c in ("\n", "\r", '"', "\\")) or ".." in Path(out_str).parts:
+                raise ValueError("Invalid output_directory")
+
         dockerfile = build_dir / "Dockerfile"
         if dockerfile.exists():
             return
@@ -427,17 +492,30 @@ class DockerRuntime:
         kind = (deployment_kind or "dockerfile").lower()
         port = int(internal_port or 8080)
         if kind == "nextjs":
-            node_version = runtime_version or "18"
+            node_version = runtime_version
+            if not node_version and (build_dir / "package.json").exists():
+                try:
+                    import json
+                    pkg = json.loads((build_dir / "package.json").read_text(encoding="utf-8"))
+                    req = str(pkg.get("engines", {}).get("node", ""))
+                    if "22" in req:
+                        node_version = "22"
+                    elif "20" in req:
+                        node_version = "20"
+                except Exception:
+                    pass
+            node_version = node_version or "20"
             install = install_command or "npm install"
             build = build_command or "npm run build"
             start = start_command or "npm start"
             dockerfile.write_text(
                 "\n".join([
-                    f"FROM node:{node_version}-alpine",
+                    f"FROM node:{node_version}-slim",
                     "WORKDIR /app",
                     "COPY . .",
-                    f"RUN {install}",
-                    f"RUN {build}",
+                    self._run_sh(install),
+                    self._run_sh(build),
+                    "ENV HOSTNAME=\"0.0.0.0\"",
                     f"ENV PORT={port}",
                     f"EXPOSE {port}",
                     f"CMD [\"sh\", \"-c\", {self._dockerfile_shell(start)}]",
@@ -460,7 +538,7 @@ class DockerRuntime:
                     f"FROM python:{python_version}-slim",
                     "WORKDIR /app",
                     "COPY . .",
-                    f"RUN {install}",
+                    self._run_sh(install),
                     f"ENV PORT={port}",
                     f"EXPOSE {port}",
                     f"CMD [\"sh\", \"-c\", {self._dockerfile_shell(start)}]",
@@ -493,7 +571,7 @@ class DockerRuntime:
                     "WORKDIR /app",
                     "COPY . .",
                     *wheel_lines,
-                    f"RUN {install}",
+                    self._run_sh(install),
                     f"ENV PORT={port}",
                     f"EXPOSE {port}",
                     f"CMD [\"sh\", \"-c\", {self._dockerfile_shell(start)}]",
@@ -504,20 +582,48 @@ class DockerRuntime:
             return
 
         if kind == "static_site":
-            out_dir = output_directory or "."
-            if build_command:
-                node_version = runtime_version or "18"
-                install = install_command or "if [ -f package.json ]; then npm install; fi"
+            has_package_json = (build_dir / "package.json").exists()
+            effective_build_cmd = build_command
+            effective_install_cmd = install_command
+            if has_package_json:
+                if not effective_build_cmd:
+                    effective_build_cmd = "npm run build"
+                if not effective_install_cmd:
+                    effective_install_cmd = "npm install"
+
+            out_dir = output_directory
+            if not out_dir or out_dir == ".":
+                if (build_dir / "dist").is_dir() or has_package_json:
+                    out_dir = "dist"
+                elif (build_dir / "build").is_dir():
+                    out_dir = "build"
+                elif (build_dir / "out").is_dir():
+                    out_dir = "out"
+                else:
+                    out_dir = "."
+
+            port = internal_port or 80
+            nginx_setup = (
+                "RUN chmod -R 777 /var/cache/nginx /var/run /var/log/nginx /etc/nginx/conf.d && "
+                "sed -i '/user  nginx;/d' /etc/nginx/nginx.conf && "
+                "sed -i 's,/var/run/nginx.pid,/tmp/nginx.pid,' /etc/nginx/nginx.conf && "
+                f"sed -i 's/listen       80;/listen       {port};/g' /etc/nginx/conf.d/default.conf && "
+                "sed -i 's/index  index.html index.htm;/index  index.html index.htm; try_files $uri $uri\\/ \\/index.html;/g' /etc/nginx/conf.d/default.conf"
+            )
+            if effective_build_cmd:
+                node_version = runtime_version or "20"
+                install = effective_install_cmd or "if [ -f package.json ]; then npm install; fi"
                 dockerfile.write_text(
                     "\n".join([
-                        f"FROM node:{node_version}-alpine AS build",
+                        f"FROM node:{node_version}-slim AS build",
                         "WORKDIR /app",
                         "COPY . .",
-                        f"RUN {install}",
-                        f"RUN {build_command}",
+                        self._run_sh(install),
+                        self._run_sh(effective_build_cmd),
                         "FROM nginx:alpine",
                         f"COPY --from=build /app/{out_dir} /usr/share/nginx/html",
-                        "EXPOSE 80",
+                        nginx_setup,
+                        f"EXPOSE {port}",
                         "",
                     ]),
                     encoding="utf-8",
@@ -527,7 +633,8 @@ class DockerRuntime:
                     "\n".join([
                         "FROM nginx:alpine",
                         f"COPY {out_dir} /usr/share/nginx/html",
-                        "EXPOSE 80",
+                        nginx_setup,
+                        f"EXPOSE {port}",
                         "",
                     ]),
                     encoding="utf-8",
@@ -561,7 +668,25 @@ class DockerRuntime:
 
         logger.info("Building Docker image %s from %s", tag, build_dir)
         try:
-            image, build_logs = self.client.images.build(path=str(build_dir), tag=tag, rm=True)
+            build_kwargs: dict[str, Any] = {
+                "path": str(build_dir),
+                "tag": tag,
+                "rm": True,
+                "forcerm": True,
+                "network_mode": "bridge",
+            }
+            if self._supports_swap():
+                build_kwargs["container_limits"] = {
+                    "memory": 1024 * 1024 * 1024,  # Cap build container at 1GB RAM
+                    "memswap": 1024 * 1024 * 1024,  # Disable swap expansion during build
+                    "cpushares": 512,               # Deprioritize build CPU vs live apps
+                }
+            else:
+                build_kwargs["container_limits"] = {
+                    "memory": 1024 * 1024 * 1024,
+                    "cpushares": 512,
+                }
+            image, build_logs = self.client.images.build(**build_kwargs)
             logger.info("Successfully built image %s", tag)
         except docker.errors.BuildError as exc:
             build_log_text = "\n".join([line.get('stream', '') for line in exc.build_log if 'stream' in line])
@@ -575,8 +700,11 @@ class DockerRuntime:
 
     @staticmethod
     def _extract_source_tar(tar_path: Path, dest_dir: Path) -> None:
-        """Extract a source bundle, skipping path traversal and special members."""
+        """Extract a source bundle, skipping path traversal, symlink escapes, and decompression bombs."""
         import tarfile
+
+        MAX_ARCHIVE_MEMBERS = 2000
+        MAX_TOTAL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB
 
         def _safe_member(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
             name = member.name.replace("\\", "/")
@@ -584,15 +712,30 @@ class DockerRuntime:
                 return None
             if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
                 return None
+            if member.issym() or member.islnk():
+                linkname = member.linkname.replace("\\", "/")
+                if linkname.startswith(("/", "\\")) or ".." in Path(linkname).parts:
+                    return None
             return member
+
+        total_bytes = 0
+        member_count = 0
+        dest_dir_resolved = dest_dir.resolve()
 
         with tarfile.open(tar_path, mode="r:gz") as tar:
             for member in tar.getmembers():
+                member_count += 1
+                if member_count > MAX_ARCHIVE_MEMBERS:
+                    break
+                total_bytes += member.size
+                if total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    break
                 safe = _safe_member(member)
                 if safe is not None:
-                    # Members were vetted by _safe_member; fully_trusted skips the
-                    # stdlib's own filter (which would abort on any odd symlink).
-                    tar.extract(safe, path=dest_dir, filter="fully_trusted")
+                    # Extra defense: verify resolved target is strictly inside destination
+                    dest_target = (dest_dir_resolved / safe.name).resolve()
+                    if dest_target.is_relative_to(dest_dir_resolved):
+                        tar.extract(safe, path=dest_dir_resolved, filter="fully_trusted")
 
     def build_from_upload(
         self,
@@ -651,6 +794,11 @@ class DockerRuntime:
         import shutil
         from pathlib import Path
 
+        if not repo_url or not str(repo_url).startswith("https://") or str(repo_url).startswith("-"):
+            raise ValueError("Invalid github_repo_url: must start with https://")
+        if not branch or str(branch).startswith("-"):
+            raise ValueError("Invalid branch")
+
         tag = f"blockhost-build-{deployment_id}"
         logger.info("Starting GitHub build for %s (branch: %s) -> %s", repo_url, branch, tag)
 
@@ -693,12 +841,22 @@ class DockerRuntime:
         for c in containers:
             c.reload()
             state_info = c.attrs.get("State", {})
+            host_port = None
+            ports = c.attrs.get("NetworkSettings", {}).get("Ports", {})
+            for _k, bindings in ports.items():
+                if bindings:
+                    try:
+                        host_port = int(bindings[0]["HostPort"])
+                        break
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        pass
             results.append({
                 "container_id": c.id,
                 "name": c.name,
                 "deployment_id": c.labels.get(_LABEL_DEPLOYMENT_ID),
                 "state": state_info.get("Status", "unknown"),
                 "image": c.image.tags[0] if c.image.tags else str(c.image.id)[:19],
+                "host_port": host_port,
             })
         return results
 

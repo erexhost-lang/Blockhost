@@ -67,12 +67,24 @@ def decode_token(token: str, *, expected_type: str) -> dict:
     settings = get_settings()
     try:
         header = jwt.get_unverified_header(token)
-        if header.get("alg") == "RS256" and settings.jwt_public_key:
-            payload = jwt.decode(token, settings.jwt_public_key, algorithms=["RS256"])
-        else:
-            if header.get("alg") == "RS256":
+        alg = header.get("alg")
+        pub_key = getattr(settings, "jwt_public_key", "") or ""
+        priv_key = getattr(settings, "jwt_private_key", "") or ""
+        has_rs256 = bool(pub_key or (isinstance(priv_key, str) and priv_key.strip()))
+        if alg == "RS256":
+            if not pub_key:
                 raise JWTError("RS256 token but no public key configured")
-            payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+            payload = jwt.decode(token, pub_key, algorithms=["RS256"])
+        elif alg == "HS256" and settings.jwt_secret_key:
+            # Reject default/insecure secret fallback when RS256 public key is present
+            if settings.jwt_secret_key in ("change-me", "dev-secret", "change-me-in-dev") and has_rs256:
+                raise JWTError("HS256 token rejected: insecure secret while RS256 is enabled")
+            # Strictly prohibit HS256 downgrade in production mode when RS256 is configured
+            if getattr(settings, "production_mode", None) is True and has_rs256:
+                raise JWTError("HS256 downgrade prohibited in production when RS256 is enabled")
+            payload = jwt.decode(token, settings.jwt_secret_key, algorithms=["HS256"])
+        else:
+            raise JWTError(f"Unsupported algorithm: {alg}")
     except JWTError as e:
         raise TokenError("Invalid token") from e
     # Accept legacy Trivia tokens that omit `type` as access tokens so one JWT

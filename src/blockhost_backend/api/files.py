@@ -422,11 +422,13 @@ def download_file(
                 resp.close()
                 raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
+            from starlette.background import BackgroundTask
+
             return StreamingResponse(
                 resp.iter_bytes(),
                 media_type=resp.headers.get("content-type"),
                 headers={"Content-Disposition": resp.headers.get("content-disposition", f"attachment; filename={os.path.basename(path)}")},
-                background=resp.close
+                background=BackgroundTask(resp.close),
             )
 
     server_root = _get_local_server_root(server)
@@ -457,12 +459,21 @@ async def upload_file(
     if server.node_id:
         node = db.get(Node, server.node_id)
         if node:
+            from blockhost_backend.orchestrator.resources import get_effective_server_resource_limits
+
             _validate_file_policy_path(path, policy, allow_root_file=False)
+            limits = get_effective_server_resource_limits(db=db, server=server)
             url = _get_agent_url(node, str(server.id), "upload")
             headers = agent_headers(node)
             async with httpx.AsyncClient(**agent_verify_kwargs()) as client:
                 files_payload = {"file": (file.filename, file.file, file.content_type)}
-                resp = await client.post(url, params=_agent_policy_params(policy, {"path": path}), headers=headers, files=files_payload, timeout=300.0)
+                resp = await client.post(
+                    url,
+                    params=_agent_policy_params(policy, {"path": path, "storage_limit_mb": limits["storage_mb"]}),
+                    headers=headers,
+                    files=files_payload,
+                    timeout=300.0,
+                )
                 if resp.status_code >= 400:
                     raise HTTPException(status_code=resp.status_code, detail=resp.text)
                 return resp.json()

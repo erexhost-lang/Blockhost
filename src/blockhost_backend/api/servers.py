@@ -1098,7 +1098,7 @@ def list_servers(
 
 
 @router.get("/{server_id}", response_model=ServerStateSnapshot)
-def get_server(
+async def get_server(
     server_id: str,
     background_tasks: BackgroundTasks,
     user: User = Depends(get_current_user),
@@ -1117,7 +1117,7 @@ def get_server(
     return ServerStateSnapshot(
         server=cached_detail["server"],
         config=cached_detail["config"],
-        stats=_get_server_stats_snapshot(server, db, background_tasks),
+        stats=await _get_server_stats_snapshot(server, db, background_tasks),
     )
 
 
@@ -1302,6 +1302,8 @@ def delete_server(
 ) -> None:
     """Stop, purge agent files, remove DB row, and delete the S3 migration snapshot."""
     server = _get_server_for_user(server_id, user, db, required_permission="start_stop")
+    if server.owner_id != user.id and not getattr(user, "is_admin", False):
+        raise HTTPException(status_code=403, detail="Only the server owner can delete a server")
     sid = str(server.id)
     server_uuid = server.id
     node_id = server.node_id
@@ -1327,7 +1329,7 @@ def delete_server(
                 logger.exception("Failed to purge agent data for %s on node %s", sid, node.name)
 
     record_audit(db, actor=user, action="server.delete", resource_type="server",
-                 resource_id=sid, meta={"name": server.name, "owner_id": str(owner_id)}, request=None)
+                 resource_id=sid, meta={"name": server.world_name, "owner_id": str(owner_id)}, request=None)
     db.delete(server)
     db.commit()
 

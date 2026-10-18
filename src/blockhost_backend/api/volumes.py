@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from typing import Any, List
 
@@ -147,9 +148,23 @@ def restore_volume_snapshot(
     node = app_dep.node
     if not node or not node.ip_address:
         raise HTTPException(status_code=400, detail="App is not assigned to a node")
-        
+
     if app_dep.state == DeploymentState.running:
         raise HTTPException(status_code=400, detail="Please stop the app before restoring a snapshot")
+
+    # Ownership check: the client must reference a snapshot that belongs to
+    # this deployment. Snapshot keys are server-generated with the format
+    # deployments/{id}/snapshots/{timestamp}.tar.gz, so accept nothing else —
+    # otherwise a tenant could restore another tenant's snapshot by key
+    # (cross-tenant data access, audit C-5).
+    expected_prefix = f"deployments/{app_dep.id}/snapshots/"
+    basename = payload.s3_key.split("/")[-1]
+    if (
+        not payload.s3_key.startswith(expected_prefix)
+        or "/" in payload.s3_key[len(expected_prefix):]
+        or not re.fullmatch(r"\d{10}\.tar\.gz", basename)
+    ):
+        raise HTTPException(status_code=403, detail="Invalid snapshot key")
 
     try:
         settings = get_settings()

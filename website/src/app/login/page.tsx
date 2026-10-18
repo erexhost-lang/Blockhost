@@ -3,9 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { ArrowLeft, ArrowRight, Loader2, Lock, Mail, ShieldAlert, Sparkles } from 'lucide-react';
 import { apiLogin } from '@/lib/api';
-import { BlockhostMark } from '@/components/Navbar';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -17,7 +15,7 @@ export default function LoginPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email || !password) {
-      setError('Please provide email and password.');
+      setError('AUTHENTICATION FAILED: EMAIL AND PASSWORD REQUIRED.');
       return;
     }
     setLoading(true);
@@ -26,7 +24,7 @@ export default function LoginPage() {
       await apiLogin(email, password);
       router.push('/dashboard');
     } catch (err: any) {
-      setError(err?.message || 'Login failed. Please check your credentials.');
+      setError(err?.message || 'AUTHENTICATION REJECTED: INVALID CREDENTIALS.');
     } finally {
       setLoading(false);
     }
@@ -41,113 +39,123 @@ export default function LoginPage() {
       await apiLogin('dev@laptop.dev', 'devpass123');
       router.push('/dashboard');
     } catch (err: any) {
-      setError(err?.message || 'Dev login failed.');
+      setError(err?.message || 'DEV AUTHENTICATION REJECTED.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="relative min-h-screen bg-black text-zinc-100 flex flex-col justify-center py-12 sm:px-6 lg:px-8 selection:bg-white/20">
-      <div className="absolute inset-0 hero-grid opacity-30 pointer-events-none" />
-
-      <div className="relative sm:mx-auto sm:w-full sm:max-w-md px-4">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-2 text-xs font-mono text-zinc-400 hover:text-white transition-colors mb-8"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" /> Back to Blockhost
-        </Link>
-
-        <div className="flex items-center gap-3">
-          <BlockhostMark className="h-9 w-9 brightness-125" />
-          <div>
-            <h2 className="text-xl font-semibold tracking-tight text-white">Log in to Blockhost</h2>
-            <p className="text-xs text-zinc-400 mt-0.5">Manage apps, databases, and token wallets</p>
-          </div>
+    <div className="relative min-h-screen bg-[#060606] text-[#F3F3EF] flex flex-col justify-between p-6 sm:p-12 font-mono selection:bg-[#E63900] selection:text-[#F3F3EF]">
+      {/* Background Parallax Subtle Watermark */}
+      <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden select-none opacity-[0.03] text-[#F3F3EF]">
+        <div className="giant-display uppercase whitespace-nowrap -ml-4 leading-[0.8] mt-24">
+          AUTHENTICATION
         </div>
+      </div>
 
-        <div className="mt-8 rounded-2xl border border-white/10 bg-zinc-950/80 p-6 sm:p-8 backdrop-blur-xl shadow-2xl shadow-black/80">
+      {/* Top Header Eyebrow */}
+      <div className="relative z-10 w-full flex items-center justify-between border-b border-hairline pb-4">
+        <Link href="/" className="hud-micro text-foreground font-bold flex items-center gap-2 hover:text-vermilion transition-colors">
+          <span className="w-1.5 h-1.5 bg-vermilion inline-block" />
+          <span>BLOCKHOST // SYS.AUTH</span>
+        </Link>
+        <div className="hud-micro text-muted">
+          SECURITY PROTOCOL: GVISOR ENCLAVE // TLS 1.3
+        </div>
+      </div>
+
+      {/* Center Auth Card */}
+      <div className="relative z-10 my-auto mx-auto w-full max-w-md py-10">
+        <div className="border border-hairline bg-[#0A0A0A] p-6 sm:p-8 backdrop-blur-sm">
+          {/* Card Header */}
+          <div className="border-b border-hairline pb-4 mb-6">
+            <div className="hud-micro text-vermilion mb-1">
+              // CLOUD CONSOLE ACCESS
+            </div>
+            <h1 className="font-display font-bold text-2xl sm:text-3xl uppercase tracking-tight text-foreground">
+              AUTHENTICATE
+            </h1>
+            <p className="hud-micro text-muted mt-1 normal-case font-mono text-[11px]">
+              Access cluster telemetry, container deployments, and managed databases.
+            </p>
+          </div>
+
+          {/* Error Banner */}
           {error && (
-            <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-red-500/20 bg-red-500/10 p-3.5 text-xs text-red-300">
-              <ShieldAlert className="h-4 w-4 shrink-0 text-red-400 mt-0.5" />
-              <span>{error}</span>
+            <div className="mb-6 p-3 border border-vermilion bg-vermilion/10 text-vermilion hud-micro font-bold">
+              [ ERROR ]: {error}
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          {/* Form */}
+          <form onSubmit={handleSubmit} className="space-y-5">
             <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">Email address</label>
-              <div className="relative">
-                <Mail className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  required
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900/60 pl-9 pr-3.5 py-2 text-sm text-white placeholder-zinc-500 transition-colors focus:border-zinc-500 focus:outline-none focus:ring-1 focus:ring-zinc-500"
-                />
-              </div>
+              <label className="block hud-micro text-muted mb-1.5 font-bold">
+                DEVELOPER EMAIL IDENTIFIER
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="developer@domain.com"
+                required
+                className="w-full bg-[#121212] border border-hairline px-3.5 py-2.5 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none transition-colors font-mono"
+              />
             </div>
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="block text-xs font-medium text-zinc-300">Password</label>
+                <label className="block hud-micro text-muted font-bold">
+                  CRYPTOGRAPHIC SECRET / PASSWORD
+                </label>
               </div>
-              <div className="relative">
-                <Lock className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-500" />
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  required
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900/60 pl-9 pr-3.5 py-2 text-sm text-white placeholder-zinc-500 transition-colors focus:border-zinc-500 focus:outline-none focus:ring-1 focus:ring-zinc-500"
-                />
-              </div>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••••••"
+                required
+                className="w-full bg-[#121212] border border-hairline px-3.5 py-2.5 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none transition-colors font-mono"
+              />
             </div>
 
             <button
               type="submit"
               disabled={loading}
-              className="cta-glow mt-2 flex w-full items-center justify-center gap-2 rounded-lg bg-white py-2.5 text-sm font-medium text-black transition-all hover:bg-zinc-200 disabled:opacity-50"
+              className="w-full btn-brutalist-vermilion py-3 text-xs font-bold disabled:opacity-50 mt-2"
             >
-              {loading ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" /> Authenticating...
-                </>
-              ) : (
-                <>
-                  Sign In <ArrowRight className="h-4 w-4" />
-                </>
-              )}
+              {loading ? '[ AUTHENTICATING... ]' : '[ AUTHORIZE SESSION ]'}
             </button>
           </form>
 
-          {/* Quick Demo Test Account Button */}
-          <div className="mt-6 pt-5 border-t border-zinc-800/80">
+          {/* Dev Quick Login Helper */}
+          <div className="mt-6 pt-5 border-t border-hairline">
             <button
-              type="button"
               onClick={fillDevAccount}
               disabled={loading}
-              className="flex w-full items-center justify-between rounded-lg border border-zinc-700/60 bg-zinc-900/80 px-3.5 py-2.5 text-xs text-zinc-300 hover:bg-zinc-800/80 hover:border-zinc-600 transition-colors"
+              className="w-full btn-brutalist py-2.5 text-[10px] text-muted hover:text-foreground"
             >
-              <div className="flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-emerald-400" />
-                <span className="font-mono text-[11px]">Use Dev Account (dev@laptop.dev)</span>
-              </div>
-              <span className="font-mono text-[10px] text-zinc-500">1-click login</span>
+              [ DEV CONSOLE // AUTOLOGIN WITH MOCK ACCOUNT ]
             </button>
           </div>
 
-          <div className="mt-6 text-center text-xs text-zinc-400">
-            Don&apos;t have an account?{' '}
-            <Link href="/register" className="font-medium text-white hover:underline underline-offset-4">
-              Sign up
+          {/* Switch to Register */}
+          <div className="mt-5 pt-4 border-t border-hairline text-center hud-micro text-muted">
+            NO CREDENTIAL INITIATED?{' '}
+            <Link href="/register" className="text-foreground hover:text-vermilion font-bold transition-colors">
+              [ PROVISION ACCOUNT ]
             </Link>
           </div>
         </div>
+      </div>
+
+      {/* Bottom Footer Metadata */}
+      <div className="relative z-10 w-full flex flex-col sm:flex-row items-center justify-between border-t border-hairline pt-4 hud-micro text-muted gap-2">
+        <div>EPHEMERAL TOKEN STORAGE // LOCALSTORAGE ISOLATION</div>
+        <Link href="/" className="hover:text-foreground transition-colors">
+          [ ← RETURN TO OFFICE DIRECTORY ]
+        </Link>
       </div>
     </div>
   );

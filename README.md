@@ -1,123 +1,214 @@
-# Blockhost: The Next-Gen Platform as a Service (PaaS)
+# ☁️ Blockhost: The Next-Gen Developer PaaS & Cloud Core
 
-Blockhost is a modern, highly scalable platform designed to host **Docker Web Apps, Databases, and Minecraft Servers** on an optimized fleet of bare-metal and cloud instances. It brings Heroku-like simplicity to developers while maintaining the extreme resource efficiency and auto-sleeping capabilities required for massive scale gaming.
+> **The Central Compute, Ingress, and Identity Backbone of the Blockhost Ecosystem.**  
+> *Deploy Docker Web Apps, Managed Databases, and High-Density Game Servers with Heroku simplicity, zero-downtime blue/green cutovers, and instant TLS.*
 
 ---
 
-## 🏗️ High-Level Architecture
+## 🌐 The Blockhost Ecosystem at a Glance
 
-The system is completely decoupled into three scalable layers:
+Blockhost is an integrated, developer-first cloud platform engineered to take software from natural language prompts to production infrastructure without friction. The platform is composed of four interconnected pillars:
+
+```
+┌───────────────────────────────────────────────────────────────────────────────────┐
+│                           CENTRAL IDENTITY & WALLET                               │
+│         Argon2id SSO • 6-Digit Email OTP • RS256/HMAC JWT • Platform Credits      │
+└────────────────────────────────────────┬──────────────────────────────────────────┘
+                                         │
+        ┌────────────────────────────────┼────────────────────────────────┐
+        ▼                                ▼                                ▼
+┌──────────────────────┐      ┌──────────────────────┐      ┌──────────────────────┐
+│   BLOCKHOST STUDIO   │      │    BLOCKHOST CLI     │      │   BLOCKHOST CLOUD    │
+│  (AI Vibe-Coding IDE)│      │  (Terminal AI & Dev) │      │  (Core PaaS Engine)  │
+│                      │      │                      │      │                      │
+│ • Natural Language UI│      │ • Terminal AI (`bh`) │      │ • Dynamic Ingress    │
+│ • Docker Sandboxes   │◄────►│ • Local Dev Server   │◄────►│ • Blue/Green Deploys │
+│ • Live Web Preview   │ sync │ • 1-Command Deploy   │ push │ • Managed Databases  │
+│ • 1-Click Publishing │      │ • Context Memory     │      │ • Rate-Limit Guards  │
+└──────────────────────┘      └──────────────────────┘      └──────────┬───────────┘
+                                                                       │
+                                                                       ▼
+                                                            ┌──────────────────────┐
+                                                            │ BLOCKHOST CLOUD VPS  │
+                                                            │ (Dedicated Compute)  │
+                                                            │                      │
+                                                            │ • Bare-Metal / VPS   │
+                                                            │ • Automated SSH/UFW  │
+                                                            │ • In-VM Metrics Agent│
+                                                            │ • Abuse Mitigation   │
+                                                            └──────────────────────┘
+```
+
+### The 4 Pillars:
+1. **[Blockhost PaaS (Core)](file:///home/seems/blockhost)** *(this repository)*: Central control plane, worker node agents, dynamic Caddy ingress, blue/green deployment cutover, managed databases, and credit wallet.
+2. **[Blockhost CLI (`bh`)](file:///home/seems/Tiaga)**: Terminal AI pair programmer, local hot-reloading dev server, project synchronizer (`bh pull`), and cloud deployment runner (`bh deploy`).
+3. **[Blockhost Studio](file:///home/seems/trivia)**: Web-based AI vibe-coding IDE with live sandboxes, AST code synthesis, visual diff inspection, and 1-click cloud publishing.
+4. **[Blockhost Cloud VPS](file:///home/seems/blockhost-vps)**: Managed infrastructure tier that provisions, bootstraps, and hardens dedicated cloud VPS instances backed by the central wallet.
+
+---
+
+## 🏗️ High-Level PaaS Architecture
 
 ```mermaid
 graph TD
-    %% Define Styles
-    classDef client fill:#f9f9f9,stroke:#333,stroke-width:2px;
-    classDef proxy fill:#e1f5fe,stroke:#03a9f4,stroke-width:2px;
-    classDef control fill:#fff3e0,stroke:#ff9800,stroke-width:2px;
-    classDef node fill:#e8f5e9,stroke:#4caf50,stroke-width:2px;
-    classDef db fill:#f3e5f5,stroke:#9c27b0,stroke-width:2px;
+    classDef client fill:#0f172a,stroke:#38bdf8,stroke-width:2px,color:#fff;
+    classDef proxy fill:#1e293b,stroke:#06b6d4,stroke-width:2px,color:#fff;
+    classDef control fill:#18181b,stroke:#f59e0b,stroke-width:2px,color:#fff;
+    classDef node fill:#14532d,stroke:#22c55e,stroke-width:2px,color:#fff;
+    classDef db fill:#3b0764,stroke:#a855f7,stroke-width:2px,color:#fff;
 
-    %% Nodes
-    Dev["👨‍💻 Developers & Gamers"]:::client
-    Caddy["🌐 Dynamic Reverse Proxy (Caddy Admin API)"]:::proxy
-    GameProxy["🎮 Game Proxy (UDP/TCP)"]:::proxy
-    
+    Users["👨‍💻 Developers / End-Users"]:::client
+    CLI["⚡ Blockhost CLI (bh)"]:::client
+    Studio["🎨 Blockhost Studio"]:::client
+
+    subgraph edgeRouting ["🌐 Global Ingress & Routing"]
+        Caddy["Caddy Edge Proxy (Automated TLS & Admin API)"]:::proxy
+        GameProxy["TCP / UDP Game Proxy"]:::proxy
+    end
+
     subgraph controlPlane ["⚙️ Control Plane (FastAPI + Celery)"]
-        API["FastAPI Backend"]:::control
-        Worker["Rebalancer / Allocator"]:::control
-        DB[("PostgreSQL")]:::db
-        Redis[("Redis Cache")]:::db
+        API["FastAPI Backend (:8080)"]:::control
+        Worker["Celery Worker (Provisioning & Billing)"]:::control
+        PG[("PostgreSQL\n(Users, Apps, Revisions, Domains)")]:::db
+        Redis[("Redis\n(Rate Limiting & Cooldowns)")]:::db
     end
 
-    subgraph agentFleet ["🖥️ Worker Nodes (Dynamic VMs/Bare-metal)"]
-        NodeA["Shared Tier - Agent"]:::node
-        NodeB["Dedicated NVMe - Agent"]:::node
-        EFS[("Amazon EFS Shared Storage")]:::db
+    subgraph workerFleet ["🖥️ Node Fleet (Worker Instances)"]
+        Node1["Worker Node 1 (:9000 Agent)"]:::node
+        Node2["Worker Node 2 (:9000 Agent)"]:::node
+        Volumes[("Persistent Volume Mounts (/data)")]:::db
     end
 
-    %% Connections
-    Dev -- "HTTP/HTTPS (Web Apps)" --> Caddy
-    Dev -- "TCP/UDP (Gaming)" --> GameProxy
-    
-    Caddy -- "Proxies Traffic" --> NodeA
-    Caddy -- "Proxies Traffic" --> NodeB
-    GameProxy -- "Forwards Packets" --> NodeA
-    
-    NodeA -- "Agent Heartbeats" --> API
-    NodeB -- "Agent Heartbeats" --> API
-    
-    Worker -- "Orchestrates & Monitors" --> DB
-    Worker -- "Auto-Scales / Evacuates" --> NodeA
-    Worker -- "Auto-Scales / Evacuates" --> NodeB
-    
-    NodeA --- EFS
-    NodeB --- EFS
+    Users -->|HTTPS| Caddy
+    CLI -->|REST / WebSockets| API
+    Studio -->|REST API| API
+    Users -->|TCP/UDP| GameProxy
+
+    Caddy -->|Internal Reverse Proxy| Node1
+    Caddy -->|Internal Reverse Proxy| Node2
+    GameProxy --> Node1
+
+    API --> PG
+    API --> Redis
+    Worker --> PG
+    Worker --> Redis
+    Worker -->|HTTP Commands| Node1
+    Worker -->|HTTP Commands| Node2
+
+    Node1 --> Volumes
+    Node2 --> Volumes
+    Node1 -.->|Heartbeat / Stats| API
+    Node2 -.->|Heartbeat / Stats| API
 ```
 
 ---
 
 ## 🚀 Key Features
 
-### 1. Unified PaaS for Apps & Gaming
-Deploy anything instantly. Whether it's a **Next.js frontend, a Python FastAPI backend, a PostgreSQL Database, or a PaperMC server**, Blockhost handles the provisioning. 
-- **Sticky Deployments:** Web apps are treated as mission-critical workloads. They run 24/7 with 100% stickiness to their node for maximum uptime.
-- **Disposable Gaming:** Minecraft servers are treated as ephemeral. The orchestrator dynamically shuffles them between nodes in the background to pack servers tightly and optimize costs.
+### 1. Zero-Downtime Blue/Green Deployments
+- When an updated bundle is deployed, Blockhost spins up the new container version on a distinct dynamic port (`32768–60999`).
+- The system executes health probes against the new instance. Once passing, Caddy traffic cuts over instantly.
+- The node agent automatically stops and cleans up (`docker rm -f`) the retired container, releasing RAM and CPU with zero leaks.
 
-### 2. The Tier System (Shared vs Dedicated)
-- **Shared Tier:** Cost-efficient nodes designed for hobby projects, basic static sites, and small gaming groups.
-- **Dedicated Tier:** High-performance nodes equipped with NVMe drives and dedicated CPU threads for production databases and high-traffic applications.
+### 2. Abuse Prevention & Cooldown Rate Limiting
+- **Concurrency Lock**: Prevents duplicate concurrent builds on the same application (`HTTP 409 Conflict`).
+- **2-Minute Cooldown**: Enforces a strict 120-second Redis-backed rate limit per app. Attempts within the cooldown window return `HTTP 429 Too Many Requests` with the exact remaining wait time and `Retry-After` header.
 
-### 3. Persistent EFS Storage & Automated Quotas
-Every deployment automatically receives a secure, persistent storage volume mounted via Amazon EFS (or local NFS equivalents). 
-- If a Node crashes, the Control Plane instantly reassigns the deployment to a healthy Node, which seamlessly remounts the exact same EFS volume.
-- **Automated Quotas:** The Agent actively monitors disk usage (`du`). If a user exceeds their database storage limit (e.g., 5GB), the Agent halts their container and flags a `quota_exceeded` status.
+### 3. Dynamic Ingress & Instant TLS
+- Driven by Caddy's dynamic Admin API.
+- Automatically handles wildcard platform subdomains (`*.blockhost.nx.kg`), local loopback addresses (`http://127.0.0.1:<port>`), and user custom domains with automated Let's Encrypt SSL.
 
-### 4. Scale-to-Zero & Infrastructure Autoscaling
-Blockhost minimizes cloud provider costs intelligently:
-- **Node Overflow:** If a node reaches 85% Active RAM, the Rebalancer automatically halts new deployments to that server. If no servers are available, the Control Plane hits your Cloud Provider API to boot up a fresh bare-metal node.
-- **Auto-Shutdown:** If all Minecraft servers are asleep and zero Web Apps are running on a specific node, the Rebalancer evacuates any suspended data and completely terminates the underlying EC2/VPS instance to save money.
+### 4. Managed Databases
+- 1-click provisioning of dedicated containerized databases: **PostgreSQL, MySQL, Redis, MongoDB**.
+- Automatic credentials generation, internal DNS hostname assignment, and AES-encrypted connection strings.
 
----
-
-## 🧩 Core Components
-
-### 1. The Control Plane
-The brains of the operation, written in **Python (FastAPI)** and backed by **PostgreSQL**. It serves the web dashboard, processes agent heartbeats, provisions Node infrastructure, and executes complex background rebalancing loops.
-
-### 2. The Agent Worker (`blockhost-agent`)
-A lightweight `systemd` Python daemon running on every worker node. It translates Control Plane commands into direct Docker Engine and host OS operations (e.g., pulling images, configuring memory constraints, tracking Minecraft log states, and enforcing disk quotas).
-
-### 3. The Client UI
-A beautiful, highly interactive cross-platform dashboard built with **Flutter**. Users can view live server logs, manage their custom domains (`url_launcher` integrated), view memory charts, and deploy apps with a single click.
+### 5. Unified Identity & Wallet (SSO)
+- Primary source of truth for all users in the ecosystem:
+  - Password hashing with **Argon2id**.
+  - 6-digit email OTP verification.
+  - Unified credit balance (`1 credit = $0.01`).
 
 ---
 
-## 🌐 Unified Developer Ecosystem (Blockhost Studio & Blockhost CLI)
+## 📁 Repository Structure
 
-Blockhost functions as the central cloud compute and identity layer for a modern 3-tier developer platform:
-
+```text
+blockhost/
+├── src/
+│   ├── blockhost_backend/        # FastAPI Control Plane
+│   │   ├── api/                  # REST routes (auth, apps, nodes, projects, databases)
+│   │   ├── config/               # Settings, production hardening, environment flags
+│   │   ├── database/             # SQLAlchemy ORM models (AppDeployment, DeploymentRevision)
+│   │   ├── runtime/              # Multi-framework Docker runtime generators
+│   │   ├── services/             # Ingress, billing, rate limiting, and node capacity
+│   │   └── worker/               # Celery async provisioning tasks
+│   ├── blockhost_agent/          # Python daemon running on worker nodes
+│   │   └── agent.py              # Docker container lifecycle, health checks, cleanup
+│   └── website/                  # Next.js customer web console (:3001)
+├── tests/                        # Comprehensive pytest test suite
+└── docker-compose.yml            # Local dev orchestration (PostgreSQL, Redis, Caddy)
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│               CENTRAL IDENTITY & COMPUTE (BLOCKHOST)            │
-│  PostgreSQL `users` table • Argon2id • 6-Digit Email OTP • JWT  │
-└────────────────────────────────┬────────────────────────────────┘
-                                 │
-           ┌─────────────────────┴─────────────────────┐
-           ▼                                           ▼
- ┌───────────────────────┐                   ┌───────────────────┐
- │   BLOCKHOST STUDIO    │                   │   BLOCKHOST CLI   │
- │   AI Vibe-Coding      │  ◄── `bh pull` ── │  Terminal Coding  │
- │   Rapid Prototypes    │  ── `bh deploy` ─►│  & Local Dev Loop │
- └───────────────────────┘                   └───────────────────┘
+
+---
+
+## 🛠️ Quickstart (Local Development)
+
+### 1. Prerequisites
+- Python 3.12+ & `uv` (or `virtualenv`)
+- Docker Engine & Docker Compose
+- Node.js 20+ (for the web console)
+
+### 2. Start Supporting Services
+```bash
+docker compose up -d blockhost-local-postgres blockhost-local-redis
 ```
 
-### 1. Single Sign-On (SSO) Architecture
-- **Single Source of Truth**: The Blockhost Control Plane PostgreSQL database houses the primary `users` table (`id`, `email`, `auth_hash`, `nickname`, `email_verified_at`, `blockcoin_balance`).
-- **Zero-Friction Authentication**: An account registered on Blockhost works instantly on Blockhost Studio and Blockhost CLI (`bh login`), and vice versa.
-- **Argon2id + Email Verification**: Accounts are secured with modern Argon2 password hashing and require 6-digit email OTP verification before activation.
-- **Shared JWT Tokens**: A unified HMAC-SHA256 and RS256 JWKS token format allows seamless authorization across web, studio, and terminal clients.
+### 3. Setup Backend Environment
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+uv pip install -e ".[dev]"
+```
 
-### 2. Developer Flywheel
-1. **Explore & Generate**: Users prototype web applications using natural language in **Blockhost Studio**.
-2. **Develop Locally**: Developers pull code locally to hack offline using **Blockhost CLI** (`bh pull`, `bh dev`).
-3. **Deploy Instantly**: Running `bh deploy` bundles the application, contacts Blockhost Cloud, provisions isolated Docker containers, mounts persistent EFS storage, and configures auto-renewing SSL certificates via Caddy.
+Configure your `.env` (or copy from `.env.example`):
+```env
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@127.0.0.1:5432/blockhost
+REDIS_URL=redis://127.0.0.1:6379/0
+JWT_SECRET_KEY=your-secure-jwt-secret-key-32-chars-minimum
+INTERNAL_API_TOKEN=internal-cluster-secret-token
+RATE_LIMIT_DEPLOY_COOLDOWN_SECONDS=120
+```
+
+### 4. Run the Control Plane & Node Agent
+```bash
+# Terminal 1: FastAPI Control Plane
+uvicorn blockhost_backend.main:app --host 127.0.0.1 --port 8080 --reload
+
+# Terminal 2: Celery Worker
+celery -A blockhost_backend.worker.celery_app worker -Q provisioning,billing,maintenance -l info
+
+# Terminal 3: Node Agent
+uvicorn blockhost_agent.agent:app --host 127.0.0.1 --port 9000 --reload
+```
+
+---
+
+## 📡 Core API Reference
+
+| Endpoint | Method | Description |
+| :--- | :--- | :--- |
+| `/api/auth/register` | `POST` | Register user; issues 6-digit OTP verification email |
+| `/api/auth/verify-email` | `POST` | Confirm email OTP; returns bearer token |
+| `/api/auth/login` | `POST` | Authenticate with email and password |
+| `/api/apps` | `GET` / `POST` | List user apps or create a new app deployment |
+| `/api/apps/{id}` | `GET` | App status, assigned host port, and live public URL |
+| `/api/apps/{id}/source` | `POST` | Upload `.tar.gz` application workspace bundle |
+| `/api/apps/{id}/deploy` | `POST` | Trigger build & run (enforces 120s cooldown & concurrency lock) |
+| `/api/apps/{id}/revisions` | `GET` | List all historical deployment revisions |
+| `/api/apps/{id}/rollback` | `POST` | Roll back instantly to a previous revision image |
+| `/api/databases` | `GET` / `POST` | Manage PostgreSQL, MySQL, Redis, or Mongo instances |
+
+---
+
+## 📄 License
+Proprietary © Seems Engineering. All rights reserved.

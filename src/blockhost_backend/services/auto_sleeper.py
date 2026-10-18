@@ -107,30 +107,28 @@ def _auto_sleeper_cycle() -> None:
             )
         ).scalars().all()
         
-        if not idle_servers:
-            return
-            
-        orchestrator = get_server_lifecycle_orchestrator()
-        
-        for server in idle_servers:
-            sid = str(server.id)
-            logger.info("[auto-sleeper] Suspending idle server %s (last active: %s)", sid, server.last_activity)
-            
-            try:
-                # 2. Stop the systemd process using the orchestrator
-                # stop_server expects a Server object, not a string!
-                # It also sets server.state = ServerState.suspended internally.
-                orchestrator.stop_server(server)
-                
-                # 3. Refresh RAM tracking on the node
-                if server.node_id:
-                    from blockhost_backend.services.node_capacity import refresh_node_allocated_ram
-                    refresh_node_allocated_ram(db, server.node_id)
-                db.commit()
-                
-            except Exception as e:
-                logger.error("[auto-sleeper] Failed to sleep server %s: %s", sid, e)
-                db.rollback()
+        if idle_servers:
+            orchestrator = get_server_lifecycle_orchestrator()
+
+            for server in idle_servers:
+                sid = str(server.id)
+                logger.info("[auto-sleeper] Suspending idle server %s (last active: %s)", sid, server.last_activity)
+
+                try:
+                    # 2. Stop the systemd process using the orchestrator
+                    # stop_server expects a Server object, not a string!
+                    # It also sets server.state = ServerState.suspended internally.
+                    orchestrator.stop_server(server)
+
+                    # 3. Refresh RAM tracking on the node
+                    if server.node_id:
+                        from blockhost_backend.services.node_capacity import refresh_node_allocated_ram
+                        refresh_node_allocated_ram(db, server.node_id)
+                    db.commit()
+
+                except Exception as e:
+                    logger.error("[auto-sleeper] Failed to sleep server %s: %s", sid, e)
+                    db.rollback()
 
         # 4. Check for idle AppDeployments
         from blockhost_backend.database.schema import AppDeployment, DeploymentState, CustomDomain, DomainStatus

@@ -78,8 +78,12 @@ class IngressService:
                 )
                 return False
         except Exception as exc:
+            from blockhost_backend.config.config_manager import get_settings
+            if getattr(get_settings(), "production_mode", False):
+                logger.error("Failed to connect to Caddy Admin API at %s: %s", self.admin_url, exc)
+                return False
             logger.warning("Failed to connect to Caddy Admin API at %s: %s (Simulating route registration for dev)", self.admin_url, exc)
-            # Return True in dev environment fallback so application logic succeeds without live Caddy container
+            return True
     async def register_fallback_route(self, domain: str) -> bool:
         """Register a Caddy route that proxies to the Control Plane's wake-proxy."""
         # Use an environment variable or default for the control plane internal address
@@ -129,7 +133,60 @@ class IngressService:
                 logger.warning("Caddy API returned status %d on fallback route: %s", resp.status_code, resp.text)
                 return False
         except Exception as exc:
+            from blockhost_backend.config.config_manager import get_settings
+            if getattr(get_settings(), "production_mode", False):
+                logger.error("Failed to connect to Caddy Admin API in production: %s", exc)
+                return False
             logger.warning("Failed to connect to Caddy Admin API: %s", exc)
+            return True
+
+    async def register_paused_route(self, domain: str) -> bool:
+        """Point Caddy route for domain to a static 'Subscription Paused' response."""
+        logger.info("Registering Caddy paused route for domain %s", domain)
+        route_payload: dict[str, Any] = {
+            "@id": f"domain-{domain}",
+            "match": [{"host": [domain]}],
+            "handle": [
+                {
+                    "handler": "static_response",
+                    "status_code": 402,
+                    "headers": {
+                        "Content-Type": ["text/html; charset=utf-8"]
+                    },
+                    "body": (
+                        "<!DOCTYPE html><html><head><title>Subscription Paused - BlockHost</title>"
+                        "<style>body{font-family:sans-serif;background:#0d1117;color:#c9d1d9;"
+                        "display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}"
+                        ".card{text-align:center;padding:2rem;background:#161b22;border:1px solid #30363d;border-radius:8px;max-width:500px;}"
+                        "h1{color:#f85149;margin-bottom:1rem;}p{color:#8b949e;line-height:1.5;}"
+                        "a{color:#58a6ff;text-decoration:none;}a:hover{text-decoration:underline;}"
+                        "</style></head><body><div class='card'>"
+                        "<h1>Subscription Paused</h1>"
+                        "<p>This deployment is temporarily paused because the associated subscription is past due.</p>"
+                        "<p>Please renew your plan in the <a href='https://blockhost.sryze.cc/dashboard'>BlockHost Dashboard</a> to reactivate your app.</p>"
+                        "</div></body></html>"
+                    )
+                }
+            ],
+            "terminal": True
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                url = f"{self.admin_url}/config/apps/http/servers/srv0/routes"
+                put_url = f"{self.admin_url}/id/domain-{domain}"
+                await client.delete(put_url)
+                resp = await client.post(url, json=route_payload)
+                if resp.status_code in (200, 201):
+                    logger.info("Successfully registered Caddy paused route for %s", domain)
+                    return True
+                logger.warning("Caddy API returned status %d on paused route: %s", resp.status_code, resp.text)
+                return False
+        except Exception as exc:
+            from blockhost_backend.config.config_manager import get_settings
+            if getattr(get_settings(), "production_mode", False):
+                logger.error("Failed to connect to Caddy Admin API in production: %s", exc)
+                return False
+            logger.warning("Failed to connect to Caddy Admin API (simulating paused route): %s", exc)
             return True
 
     async def unregister_route(self, domain: str) -> bool:
@@ -145,6 +202,10 @@ class IngressService:
                 logger.warning("Caddy API returned status %d on route deletion: %s", resp.status_code, resp.text)
                 return False
         except Exception as exc:
+            from blockhost_backend.config.config_manager import get_settings
+            if getattr(get_settings(), "production_mode", False):
+                logger.error("Failed to delete Caddy route in production at %s: %s", self.admin_url, exc)
+                return False
             logger.warning("Failed to delete Caddy route at %s: %s", self.admin_url, exc)
             return True
 
@@ -175,14 +236,17 @@ class IngressService:
                 "txt": expected_txt,
             },
             "records": {"a": [], "cname": [], "txt": []},
-            "checks": {"a": False, "cname": False, "txt": False},
+            "checks": {"a": False, "cname": False, "txt": False, "txt_record": False},
             "valid": False,
             "errors": [],
         }
 
-        if domain.endswith(".test") or domain.endswith(".local") or os.getenv("TESTING") == "1":
+        from blockhost_backend.config.config_manager import get_settings
+        is_prod = getattr(get_settings(), "production_mode", False) is True
+        if not is_prod and (domain.endswith(".test") or domain.endswith(".local") or os.getenv("TESTING") == "1"):
             diagnostics["valid"] = True
             diagnostics["checks"]["testing_override"] = True
+            diagnostics["checks"]["txt_record"] = True
             return diagnostics
 
         try:
@@ -206,11 +270,16 @@ class IngressService:
             for rdata in answers:
                 txt_records.extend(part.decode("utf-8", errors="replace") for part in getattr(rdata, "strings", []))
             diagnostics["records"]["txt"] = txt_records
-            diagnostics["checks"]["txt"] = bool(expected_txt and expected_txt in txt_records)
+            txt_ok = bool(expected_txt and expected_txt in txt_records)
+            diagnostics["checks"]["txt"] = txt_ok
+            diagnostics["checks"]["txt_record"] = txt_ok
         except Exception as exc:
             diagnostics["errors"].append(f"TXT lookup failed: {exc}")
 
-        diagnostics["valid"] = any(diagnostics["checks"].values())
+        if expected_txt:
+            diagnostics["valid"] = bool(diagnostics["checks"]["txt_record"])
+        else:
+            diagnostics["valid"] = any(diagnostics["checks"].values())
         return diagnostics
 
     @staticmethod

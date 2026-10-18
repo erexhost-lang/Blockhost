@@ -12,8 +12,22 @@ _FORBIDDEN_SECRETS = frozenset(
         "change-me-in-dev",
         "change-me-in-prod",
         "change-me-billing-secret",
+        "dev-secret",
+        "dev-jwt-secret-key-change-in-production",
+        "dev-agent-token-change-in-production",
     }
 )
+
+
+def _is_insecure_secret(val: str | None) -> bool:
+    if not val:
+        return True
+    s = val.strip().lower()
+    if s in _FORBIDDEN_SECRETS:
+        return True
+    if "change-in-production" in s or "change-me" in s:
+        return True
+    return False
 
 
 def validate_production_settings(settings: Settings) -> None:
@@ -25,8 +39,8 @@ def validate_production_settings(settings: Settings) -> None:
     if settings.database_url.startswith("sqlite"):
         errors.append("DATABASE_URL must be PostgreSQL when PRODUCTION_MODE=true")
 
-    if settings.jwt_secret_key in _FORBIDDEN_SECRETS or len(settings.jwt_secret_key) < 32:
-        errors.append("JWT_SECRET_KEY must be set to a strong secret (32+ characters)")
+    if _is_insecure_secret(settings.jwt_secret_key) or len(settings.jwt_secret_key) < 32:
+        errors.append("JWT_SECRET_KEY must be set to a strong secret (32+ characters) without default placeholders")
 
     if not settings.jwt_private_key:
         errors.append(
@@ -35,12 +49,12 @@ def validate_production_settings(settings: Settings) -> None:
             "-pubout -out jwt_public.pem"
         )
 
-    if settings.worker_agent_token in _FORBIDDEN_SECRETS or len(settings.worker_agent_token) < 32:
-        errors.append("WORKER_AGENT_TOKEN must be set to a strong secret (32+ characters)")
+    if _is_insecure_secret(settings.worker_agent_token) or len(settings.worker_agent_token) < 32:
+        errors.append("WORKER_AGENT_TOKEN must be set to a strong secret (32+ characters) without default placeholders")
 
-    if settings.internal_api_token in _FORBIDDEN_SECRETS or len(settings.internal_api_token) < 32:
+    if _is_insecure_secret(settings.internal_api_token) or len(settings.internal_api_token) < 32:
         errors.append("INTERNAL_API_TOKEN must be set to a strong secret (32+ characters) "
-                      "for the ecosystem internal APIs (credits spend, server wake)")
+                      "for the ecosystem internal APIs (credits spend, server wake) without default placeholders")
     elif settings.internal_api_token == settings.worker_agent_token:
         import logging
         logging.getLogger(__name__).warning(

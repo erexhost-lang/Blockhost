@@ -83,9 +83,13 @@ def run_subscription_expiration():
     logger.info("Running subscription expiration task")
     try:
         from blockhost_backend.database.db import SessionLocal
+        from blockhost_backend.services.billing import process_subscription_expirations
         from blockhost_backend.services.platform_billing import close_overdue_usage_periods
 
         with SessionLocal() as db:
+            expired = process_subscription_expirations(db)
+            if expired:
+                logger.info("Processed %d expired subscription(s)", expired)
             stats = close_overdue_usage_periods(db)
             db.commit()
             if stats:
@@ -99,18 +103,28 @@ def run_subscription_expiration():
 
 @shared_task(name="blockhost_backend.worker.tasks.provision_resource", base=BlockhostTask)
 def provision_resource(resource_type: str, resource_id: str) -> None:
+    import uuid as _uuid
     from blockhost_backend.services.provisioning import provision_resource as _provision
 
     logger.info("Provisioning %s %s (queued)", resource_type, resource_id)
-    _provision(resource_type, resource_id)
+    try:
+        parsed_id = _uuid.UUID(str(resource_id))
+    except (ValueError, TypeError):
+        parsed_id = resource_id
+    _provision(resource_type, parsed_id)
 
 
 @shared_task(name="blockhost_backend.worker.tasks.suspend_resource", base=BlockhostTask)
 def suspend_resource(resource_type: str, resource_id: str) -> None:
+    import uuid as _uuid
     from blockhost_backend.services.provisioning import suspend_resource as _suspend
 
     logger.info("Suspending %s %s (queued)", resource_type, resource_id)
-    _suspend(resource_type, resource_id)
+    try:
+        parsed_id = _uuid.UUID(str(resource_id))
+    except (ValueError, TypeError):
+        parsed_id = resource_id
+    _suspend(resource_type, parsed_id)
 
 
 @shared_task(name="blockhost_backend.worker.tasks.send_verification_email", base=BlockhostTask)

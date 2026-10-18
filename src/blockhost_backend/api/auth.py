@@ -86,11 +86,11 @@ def _grant_referral_bonus(db: Session, user: User) -> None:
             user.id,
         )
         return
-    user.blockcoin_balance += 100
+    user.blockcoin_balance += 10
     db.add(
         BlockcoinTransaction(
             user_id=user.id,
-            amount=100,
+            amount=10,
             reason=BlockcoinReason.referral,
             meta={"referred_by": str(user.referred_by_id)},
         )

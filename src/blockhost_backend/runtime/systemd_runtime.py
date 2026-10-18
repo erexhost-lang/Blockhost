@@ -561,8 +561,21 @@ class SystemdRuntime:
             # But we can at least try creating it.
             # actually if we are the agent, we own the directory so it's fine.
 
-        with open(fifo_path, "w") as f:
-            f.write(command + "\n")
+        # stdin FIFOs are line-oriented: an embedded newline would let a single
+        # user-supplied "command" smuggle extra server commands (e.g. via the
+        # console API). Reject anything that is not exactly one line.
+        if "\r" in command or "\n" in command or not command.strip():
+            raise ValueError("Server commands must be a single line")
+
+        import errno
+        try:
+            fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(command + "\n")
+        except OSError as exc:
+            if exc.errno in (errno.ENXIO, errno.EPIPE):
+                raise RuntimeError(f"Server {server_id} is not listening on stdin (server stopped or restarting)") from exc
+            raise
 
     def add_log_listener(self, server_id: str, listener: LogListener) -> None:
         if shutil.which("journalctl") is None:

@@ -202,6 +202,37 @@ def cancel_platform_subscription(
     if not sub:
         raise HTTPException(status_code=404, detail="No active platform subscription")
 
+    settings = get_settings()
+    if sub.provider_subscription_id and settings.paddle_api_key:
+        base_url = (
+            "https://sandbox-api.paddle.com"
+            if settings.paddle_env == "sandbox"
+            else "https://api.paddle.com"
+        )
+        try:
+            resp = httpx.post(
+                f"{base_url}/subscriptions/{sub.provider_subscription_id}/cancel",
+                headers={
+                    "Authorization": f"Bearer {settings.paddle_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"effective_from": "immediately"},
+                timeout=10.0,
+            )
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Paddle subscription cancellation returned %s for %s: %s",
+                    resp.status_code,
+                    sub.provider_subscription_id,
+                    resp.text,
+                )
+        except Exception as e:
+            logger.warning(
+                "Failed to cancel Paddle subscription %s: %s",
+                sub.provider_subscription_id,
+                e,
+            )
+
     sub.status = BillingSubscriptionStatus.cancelled
     db.commit()
     plan = resolve_platform_plan(db, user.id)
@@ -210,3 +241,4 @@ def cancel_platform_subscription(
         "now_on_plan": plan["id"],
         "entitlements": plan["entitlements"],
     }
+

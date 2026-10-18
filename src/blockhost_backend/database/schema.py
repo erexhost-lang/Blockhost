@@ -87,6 +87,15 @@ class BillingSubscriptionStatus(str, enum.Enum):
     grace_period = "grace_period"
     suspended = "suspended"
     cancelled = "cancelled"
+    past_due = "past_due"
+    evacuating = "evacuating"
+    # Aliases
+    ACTIVE = "active"
+    GRACE_PERIOD = "grace_period"
+    SUSPENDED = "suspended"
+    CANCELLED = "cancelled"
+    PAST_DUE = "past_due"
+    EVACUATING = "evacuating"
 
 
 class BillingResourceType(str, enum.Enum):
@@ -190,11 +199,30 @@ class BlockcoinReason(str, enum.Enum):
     inference = "inference"
 
 
+class NodeType(str, enum.Enum):
+    SHARED_POOL = "SHARED_POOL"
+    DEDICATED_VPS = "DEDICATED_VPS"
+
+
+class PlanTier(str, enum.Enum):
+    SANDBOX = "SANDBOX"
+    HOBBY = "HOBBY"
+    PRO_VPS = "PRO_VPS"
+    ENTERPRISE_VPS = "ENTERPRISE_VPS"
+
+
 class NodeState(str, enum.Enum):
     online = "online"
     offline = "offline"
     draining = "draining"
     starting = "starting"
+    reclaimable = "reclaimable"
+    # Aliases
+    ONLINE = "online"
+    OFFLINE = "offline"
+    DRAINING = "draining"
+    STARTING = "starting"
+    RECLAIMABLE = "reclaimable"
 
 
 class NodeTier(str, enum.Enum):
@@ -221,6 +249,9 @@ class DeploymentState(str, enum.Enum):
     error = "error"
     crash_loop = "crash_loop"
     quota_exceeded = "quota_exceeded"
+
+
+DatabaseState = DeploymentState
 
 
 class HealthStatus(str, enum.Enum):
@@ -292,9 +323,19 @@ class User(Base):
     referrer_code: Mapped[str] = mapped_column(String(16), unique=True, index=True, nullable=False)
     referred_by_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     blockcoin_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ai_credits_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    plan_tier: Mapped[PlanTier] = mapped_column(
+        Enum(PlanTier), nullable=False, default=PlanTier.SANDBOX, server_default=PlanTier.SANDBOX.value
+    )
     stripe_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # Paddle customer id (captured from webhooks) — used to invoice usage overages.
     paddle_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    # --- OpenRouter per-user provisioned key metadata ---
+    openrouter_key_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    openrouter_api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    openrouter_limit_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    openrouter_synced_usage_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
 
     # --- OAuth fields ---
     google_sub: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
@@ -312,6 +353,23 @@ class User(Base):
     servers: Mapped[list["Server"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
     deployments: Mapped[list["AppDeployment"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
     projects: Mapped[list["Project"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
+    nodes: Mapped[list["Node"]] = relationship("Node", back_populates="owner")
+    archives: Mapped[list["UserArchive"]] = relationship("UserArchive", back_populates="user", cascade="all, delete-orphan")
+
+    @property
+    def plan(self) -> str:
+        tier = getattr(self, "plan_tier", PlanTier.SANDBOX)
+        return tier.value if hasattr(tier, "value") else str(tier)
+
+    @plan.setter
+    def plan(self, value: str | PlanTier) -> None:
+        if isinstance(value, PlanTier):
+            self.plan_tier = value
+        elif isinstance(value, str):
+            try:
+                self.plan_tier = PlanTier[value.upper()]
+            except KeyError:
+                self.plan_tier = PlanTier.SANDBOX
 
 
 
@@ -465,6 +523,7 @@ class BillingSubscription(Base):
         Enum(BillingSubscriptionStatus), index=True, nullable=False, default=BillingSubscriptionStatus.active
     )
     provider_subscription_id: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    plan_tier: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Hard ceiling on overage USD charged per month for platform plans.
     # NULL = plan default (Pro: $50); 0 = explicitly uncapped.
     monthly_spend_cap_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
@@ -473,6 +532,14 @@ class BillingSubscription(Base):
 
     plan: Mapped[BillingPlan] = relationship(back_populates="subscriptions")
     platform_plan: Mapped["PlatformPlan | None"] = relationship(lazy="select")
+
+    @property
+    def current_period_end(self) -> datetime:
+        return self.expires_at
+
+    @current_period_end.setter
+    def current_period_end(self, value: datetime) -> None:
+        self.expires_at = value
 
 
 class PlatformPlan(Base):
@@ -793,6 +860,12 @@ class Node(Base):
     ip_address: Mapped[str] = mapped_column(String(64), nullable=False)
     agent_port: Mapped[int] = mapped_column(Integer, nullable=False, default=9000)
 
+    node_type: Mapped[NodeType] = mapped_column(
+        Enum(NodeType), nullable=False, default=NodeType.SHARED_POOL, server_default=NodeType.SHARED_POOL.value
+    )
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=True)
+    registration_token_hash: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+
     status: Mapped[NodeState] = mapped_column(Enum(NodeState), nullable=False, default=NodeState.offline)
     status_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -807,13 +880,18 @@ class Node(Base):
     provider_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     total_ram_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    allocated_ram_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     used_ram_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cpu_cores: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     cpu_usage_percent: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
 
+    public_ipv4: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ssh_port: Mapped[int] = mapped_column(Integer, nullable=False, default=22, server_default="22")
+
     last_heartbeat: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
+    owner: Mapped[User | None] = relationship("User", foreign_keys=[owner_user_id], back_populates="nodes")
     servers: Mapped[list["Server"]] = relationship(back_populates="node")
     deployments: Mapped[list["AppDeployment"]] = relationship(back_populates="node")
 
@@ -865,6 +943,7 @@ class AppDeployment(Base):
     cpu_limit: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     storage_limit_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=5120)
     last_network_rx: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    auto_sleep: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
 
     deploy_webhook_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -1021,3 +1100,24 @@ class FailedJob(Base):
     args_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     error: Mapped[str] = mapped_column(Text, nullable=False, default="")
     failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UserArchive(Base):
+    """Cold storage archive of user apps, persistent volumes, and databases stored on Hetzner Storage Box."""
+
+    __tablename__ = "user_archives"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
+    archive_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    node_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("nodes.id"), nullable=True)
+    manifest_data: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="completed")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    user: Mapped["User"] = relationship("User", back_populates="archives")
+
