@@ -3,7 +3,7 @@
 
 Stop paying hundreds of dollars every month to Vercel, Heroku, or AWS for hosting personal apps and client projects.
 
-**BlockHost Pro Kit** turns any cheap \$4–\$10/month VPS (or your local laptop) into a full-featured, multi-tenant deployment platform with automated SSL, managed Postgres, real-time telemetry, zero-downtime blue/green deploys, and an integrated vibe-coding IDE.
+**BlockHost Pro Kit** turns any cheap $4–$10/month VPS (or your local laptop) into a full-featured, multi-tenant deployment platform with automated SSL, managed Postgres, real-time telemetry, zero-downtime blue/green deploys, and CLI-driven deployments.
 
 ---
 

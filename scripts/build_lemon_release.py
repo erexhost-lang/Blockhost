@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import subprocess
 import zipfile
@@ -26,7 +27,6 @@ from typing import List, Tuple
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT_DIR / "dist"
 OUTPUT_ZIP = DIST_DIR / "blockhost-pro-kit-v1.0.zip"
-STUDIO_DIR = Path.home() / "trivia" / "blockhost-studio"
 
 # Explicit directory exclusions
 EXCLUDE_DIR_NAMES = {
@@ -297,6 +297,14 @@ def build_release_zip(
             zipf.write(file_path, arcname=arcname)
             file_entries.append((fsize, arcname))
             total_raw_bytes += fsize
+
+    # Clean up temporary compiled artifacts from workspace so source tests remain pure
+    for so_file in (ROOT_DIR / "src").rglob("*.so"):
+        try:
+            so_file.unlink()
+        except OSError:
+            pass
+    shutil.rmtree(ROOT_DIR / "build", ignore_errors=True)
 
     zip_size_bytes = output_path.stat().st_size
     zip_size_mb = zip_size_bytes / (1024 * 1024)

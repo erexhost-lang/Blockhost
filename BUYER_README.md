@@ -54,7 +54,7 @@ All you need is **Docker** and **Docker Compose**:
 When `start.sh` or `start.ps1` executes, it automatically:
 1. **Generates Cryptographic Secrets:** Creates a secure `.env` file with random high-entropy passwords for PostgreSQL (`POSTGRES_PASSWORD`), JWT auth (`JWT_SECRET`), and the internal agent communication token (`AGENT_SECRET`).
 2. **Binds Your License:** Configures `BLOCKHOST_LICENSE_KEY` with your Lemon Squeezy activation key.
-3. **Builds the Cython Production Stack:** Builds `Dockerfile.pro-release` compiling core orchestration modules into native C extensions (`.so`) for maximum speed and security.
+3. **Packages Pre-Compiled Binary Core:** Ships pre-compiled native C extensions (`.so`) for maximum speed, security, and IP protection.
 4. **Starts All Services:** Spawns Postgres 16, Redis 7, database migrations, and the FastAPI backend.
 
 ---

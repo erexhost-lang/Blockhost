@@ -51,8 +51,16 @@ unzip -q "${RELEASE_ZIP}" -d "${INVALID_DIR}"
 cd "${INVALID_DIR}/blockhost-pro-kit"
 chmod +x start.sh
 
+# Explicitly inject PYTEST_CURRENT_TEST into the container environment to prove bypass is rejected
+cat << 'EOF' > docker-compose.override.yml
+services:
+  api:
+    environment:
+      - PYTEST_CURRENT_TEST=tests/test_something.py::test_case
+EOF
+
 # Run with DEV_BYPASS_TOKEN
-echo "Starting container stack with DEV_BYPASS_TOKEN to prove rejection..."
+echo "Starting container stack with DEV_BYPASS_TOKEN and PYTEST_CURRENT_TEST=1 injected in container..."
 ./start.sh --license-key "DEV_BYPASS_TOKEN" >/dev/null 2>&1 || true
 
 echo "Waiting for api service to attempt startup and execute license guard check..."

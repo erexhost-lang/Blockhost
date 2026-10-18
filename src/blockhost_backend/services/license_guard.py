@@ -462,20 +462,11 @@ To move a license from an old server, run:
     print(banner, file=sys.stderr)
 
 
-def is_test_environment() -> bool:
-    """Detects whether code is executing strictly inside a pytest test runner."""
-    return "PYTEST_CURRENT_TEST" in os.environ
-
-
 def enforce_license_on_startup() -> dict[str, Any]:
     """Hooked into FastAPI lifespan startup.
 
-    Enforces commercial license validation unless executing strictly inside pytest.
+    Enforces commercial license validation on server boot.
     """
-    if is_test_environment():
-        logger.info("Running under pytest test runner: Lemon Squeezy license check bypassed.")
-        return {"status": "test_bypass", "license_key": "pytest_internal_key"}
-
     license_key = (os.getenv("BLOCKHOST_LICENSE_KEY") or "").strip()
 
     if not license_key:

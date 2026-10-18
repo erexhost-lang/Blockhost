@@ -320,28 +320,32 @@ def test_lemon_squeezy_deactivation_flow(tmp_path: Path):
             assert not cache_file.is_file()  # Cache must be wiped
 
 
-def test_enforce_license_on_startup_missing_key():
-    with patch("blockhost_backend.services.license_guard.is_test_environment", return_value=False), \
-         patch.dict(os.environ, {"BLOCKHOST_LICENSE_KEY": ""}):
-
-        with pytest.raises(LicenseValidationError) as exc_info:
-            enforce_license_on_startup()
-
-        assert "BLOCKHOST_LICENSE_KEY environment variable is missing" in str(exc_info.value)
+def test_enforce_license_on_startup_missing_key(monkeypatch):
+    monkeypatch.setenv("BLOCKHOST_LICENSE_KEY", "")
+    with pytest.raises(LicenseValidationError) as exc_info:
+        enforce_license_on_startup()
+    assert "BLOCKHOST_LICENSE_KEY environment variable is missing" in str(exc_info.value)
 
 
-def test_enforce_license_on_startup_dev_bypass():
-    with patch("blockhost_backend.services.license_guard.is_test_environment", return_value=True):
-        res = enforce_license_on_startup()
-        assert res["status"] == "test_bypass"
-        assert res["license_key"] == "pytest_internal_key"
+def test_enforce_license_on_startup_success(monkeypatch):
+    monkeypatch.setenv("BLOCKHOST_LICENSE_KEY", "BH-TEST-KEY")
+    monkeypatch.setattr(
+        "blockhost_backend.services.license_guard.activate_or_validate_license",
+        lambda key: {"status": "valid", "instance_id": "inst_123"},
+    )
+    res = enforce_license_on_startup()
+    assert res["status"] == "valid"
+    assert res["instance_id"] == "inst_123"
 
 
-def test_dev_bypass_token_rejected_outside_pytest():
-    """Verify that DEV_BYPASS_TOKEN is not accepted as a valid key at runtime outside pytest."""
-    with patch("blockhost_backend.services.license_guard.is_test_environment", return_value=False), \
-         patch.dict(os.environ, {"BLOCKHOST_LICENSE_KEY": "DEV_BYPASS_TOKEN"}), \
-         patch("blockhost_backend.services.license_guard.activate_or_validate_license", side_effect=LicenseValidationError("Invalid license key")):
-        with pytest.raises(LicenseValidationError) as exc_info:
-            enforce_license_on_startup()
-        assert "Invalid license key" in str(exc_info.value)
+def test_enforce_license_pytest_env_var_ignored(monkeypatch):
+    """Verify that setting PYTEST_CURRENT_TEST has no effect and cannot bypass license verification."""
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/fake_test.py::test_fake")
+    monkeypatch.setenv("BLOCKHOST_LICENSE_KEY", "DEV_BYPASS_TOKEN")
+    monkeypatch.setattr(
+        "blockhost_backend.services.license_guard.activate_or_validate_license",
+        MagicMock(side_effect=LicenseValidationError("Invalid license key")),
+    )
+    with pytest.raises(LicenseValidationError) as exc_info:
+        enforce_license_on_startup()
+    assert "Invalid license key" in str(exc_info.value)
