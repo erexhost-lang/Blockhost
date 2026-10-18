@@ -235,6 +235,16 @@ class BillingLifecycleOrchestrator:
                 except Exception:
                     pass
 
+            # If this is a provisioned Contabo VPS, trigger OS reinstall to return node to fresh state
+            if vps_node.provider_instance_id:
+                try:
+                    from blockhost_backend.services.contabo_client import ContaboProvider
+                    contabo = ContaboProvider()
+                    contabo.reinstall_instance(vps_node.provider_instance_id)
+                    logger.info("Triggered Contabo reinstall for instance %s on node %s", vps_node.provider_instance_id, vps_node.id)
+                except Exception as exc:
+                    logger.warning("Contabo reinstall failed for instance %s: %s", vps_node.provider_instance_id, exc)
+
             vps_node.status = NodeState.reclaimable
             vps_node.owner_user_id = None
             vps_node.allocated_ram_mb = 0

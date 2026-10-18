@@ -877,7 +877,7 @@ class Node(Base):
     tier: Mapped[NodeTier] = mapped_column(Enum(NodeTier), nullable=False, default=NodeTier.shared)
 
     provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    provider_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    provider_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
 
     total_ram_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     allocated_ram_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")

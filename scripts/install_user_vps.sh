@@ -165,8 +165,18 @@ SyslogIdentifier=blockhost-agent
 WantedBy=multi-user.target
 EOF
 
+# Ensure /opt/blockhost and virtualenv exist
+mkdir -p /opt/blockhost
+if [ ! -d "/opt/blockhost/.venv" ]; then
+    echo "Creating python venv in /opt/blockhost/.venv..."
+    python3 -m venv /opt/blockhost/.venv
+    /opt/blockhost/.venv/bin/pip install --upgrade pip --quiet || true
+    /opt/blockhost/.venv/bin/pip install fastapi uvicorn psutil httpx "python-jose[cryptography]" zstandard --quiet || true
+fi
+
 systemctl daemon-reload
 systemctl enable blockhost-agent
+systemctl restart blockhost-agent || true
 
 echo "================================================================="
 echo " ✅ BlockHost Dedicated VPS Setup Complete!"
