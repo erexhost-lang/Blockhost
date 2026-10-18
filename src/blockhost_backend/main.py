@@ -57,6 +57,8 @@ def _reconcile_stuck_deployments() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from blockhost_backend.services.license_guard import enforce_license_on_startup
+    enforce_license_on_startup()
     bootstrap_database()
     bootstrap_application_data()
     _reconcile_stuck_deployments()

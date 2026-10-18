@@ -1,0 +1,100 @@
+# ==============================================================================
+# BlockHost Pro — Self-Hosted Production Compose Stack
+#
+# Launches:
+# 1. PostgreSQL 16 database
+# 2. Redis 7 cache & lock engine
+# 3. Database migrations (runs once at boot)
+# 4. BlockHost Pro API Gateway (FastAPI with Cython .so binaries)
+# ==============================================================================
+
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-blockhost}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-blockhost}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - pro-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-blockhost} -d ${POSTGRES_DB:-blockhost}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    networks:
+      - pro-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.pro-release
+    environment:
+      RUN_MIGRATIONS: "1"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-blockhost}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blockhost}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - pro-net
+    command: ["sh", "-c", "echo 'Database migration completed'"]
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.pro-release
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-blockhost}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blockhost}
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET}
+      AGENT_SECRET: ${AGENT_SECRET}
+      BLOCKHOST_LICENSE_KEY: ${BLOCKHOST_LICENSE_KEY}
+      APP_ENV: production
+      PORT: "8000"
+    volumes:
+      - blockhost_data:/app/data
+      - blockhost_license:/etc/blockhost
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - pro-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+networks:
+  pro-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  blockhost_data:
+  blockhost_license:

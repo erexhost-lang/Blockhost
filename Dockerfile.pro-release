@@ -1,0 +1,86 @@
+# ==============================================================================
+# BlockHost Pro — Multi-Stage Commercial Release Dockerfile
+#
+# Stage 1 (builder): Compiles proprietary orchestration modules with Cython
+# Stage 2 (runtime): Minimal slim production image containing .so binaries
+# ==============================================================================
+
+FROM python:3.11-slim AS builder
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    python3-dev \
+    build-essential \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install build dependencies
+RUN pip install --no-cache-dir uv cython setuptools
+
+# Copy dependencies and application source
+COPY pyproject.toml uv.lock ./
+COPY src ./src
+COPY scripts ./scripts
+COPY alembic ./alembic
+COPY alembic.ini ./
+
+# Install Python requirements
+RUN uv pip install --system --no-cache-dir .
+
+# Compile proprietary modules into .so C-extensions
+RUN python scripts/compile_core.py build_ext --inplace
+
+# Purge source .py and generated .c files for proprietary modules
+RUN rm -f \
+    src/blockhost_backend/api/deployments.py \
+    src/blockhost_backend/api/deployments.c \
+    src/blockhost_backend/services/node_migrator.py \
+    src/blockhost_backend/services/node_migrator.c \
+    src/blockhost_backend/orchestrator/billing_lifecycle.py \
+    src/blockhost_backend/orchestrator/billing_lifecycle.c \
+    src/blockhost_agent/evacuator.py \
+    src/blockhost_agent/evacuator.c \
+    src/blockhost_backend/services/license_guard.py \
+    src/blockhost_backend/services/license_guard.c && \
+    rm -rf build/
+
+# ==============================================================================
+# Stage 2: Runtime image (No C compiler, only binary .so extensions)
+# ==============================================================================
+FROM python:3.11-slim AS runtime
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    libpq5 \
+    net-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy installed dependencies and binaries from builder
+COPY --from=builder /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=builder /usr/local/bin /usr/local/bin
+
+# Copy compiled application code (.so binaries included, proprietary .py source excluded)
+COPY --from=builder /app/src /app/src
+COPY --from=builder /app/alembic /app/alembic
+COPY --from=builder /app/alembic.ini /app/alembic.ini
+COPY --from=builder /app/pyproject.toml /app/pyproject.toml
+COPY deploy/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app/src
+ENV APP_ENV=production
+
+RUN mkdir -p /app/data/versions /app/data/servers /app/data/backups /app/data/logs /etc/blockhost
+
+WORKDIR /app/src
+
+EXPOSE 8000
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["uvicorn", "blockhost_backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
