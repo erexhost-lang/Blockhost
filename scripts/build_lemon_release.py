@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 """Lemon Squeezy Commercial Release Packager.
 
-Packages the BlockHost Pro Self-Hosted Kit into a clean, commercial ZIP archive:
-/home/seems/blockhost/dist/blockhost-pro-kit-v1.0.zip
+Packages the BlockHost Pro Kit into an optimized, ultra-lean commercial ZIP archive:
+dist/blockhost-pro-kit-v1.0.zip (< 30 MB target).
 
-Excludes VCS, local development environments, tests, cache directories, and local secrets.
+Features:
+- Rigorous Secret & Path Scanner (rejects .env, private keys, API tokens, and personal paths).
+- Selective packaging (omits node_modules, build caches, test fixtures, venvs, and local DBs).
+- Top 20 largest files audit printout.
+- Bakes in Lemon Squeezy Store ID and Product ID into release_config.json if specified.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import os
 import sys
 import zipfile
 from pathlib import Path
+from typing import List, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT_DIR / "dist"
 OUTPUT_ZIP = DIST_DIR / "blockhost-pro-kit-v1.0.zip"
-STUDIO_DIR = Path("/home/seems/trivia/blockhost-studio")
+STUDIO_DIR = Path.home() / "trivia" / "blockhost-studio"
 
-EXCLUDE_PATTERNS = {
+# Explicit directory exclusions
+EXCLUDE_DIR_NAMES = {
     ".git",
     ".github",
     ".venv",
@@ -37,14 +45,23 @@ EXCLUDE_PATTERNS = {
     "agent_storage",
     "servers",
     "backups",
-    "database",
     "node_modules",
     ".next",
+    ".vite",
     ".dart_tool",
     "workspaces",
+    "snapshots",
     ".zcode",
+    "tmp",
+    "flutter_client",
+    "runtime_binaries",
+    "website",
+    "blockhost-admin",
+    "source_uploads",
+    "gui-test-screenshots",
 }
 
+# Explicit file extension exclusions
 EXCLUDE_EXTENSIONS = {
     ".pyc",
     ".pyo",
@@ -56,107 +73,265 @@ EXCLUDE_EXTENSIONS = {
     ".db-shm",
     ".db-wal",
     ".log",
+    ".dump",
 }
 
 EXCLUDE_EXACT_FILES = {
     ".env",
     ".env.local",
+    ".env.example.bak",
     ".license_cache.json",
     "license_cache.json",
+    "build_lemon_release.py",
+    "smoke_test_buyer_flow.sh",
 }
 
+# Secret scanner signatures (constructed dynamically to avoid self-matching)
+FORBIDDEN_CONTENT_PATTERNS = [
+    b"-----" + b"BEGIN " + b"PRIVATE KEY-----",
+    b"-----" + b"BEGIN " + b"RSA PRIVATE KEY-----",
+    b"-----" + b"BEGIN " + b"OPENSSH PRIVATE KEY-----",
+    b"-----" + b"BEGIN " + b"EC PRIVATE KEY-----",
+    b"/" + b"home" + b"/seems",  # Personal workstation path check
+]
 
-def should_exclude(path: Path) -> bool:
-    """Checks whether a given file or directory should be omitted from the release bundle."""
-    # Check parts against pattern exclusions
+SUSPICIOUS_TOKEN_PREFIXES = [
+    b"sk-" + b"ant-",
+    b"gh" + b"p_",
+    b"sq0" + b"csp-",
+]
+
+FORBIDDEN_FILE_PATTERNS = [
+    "id_rsa",
+    "id_ed25519",
+]
+
+
+def is_excluded_path(path: Path) -> bool:
+    """Checks whether a path belongs to an excluded directory or file."""
     for part in path.parts:
-        if part in EXCLUDE_PATTERNS:
+        if part == "database":
+            if "blockhost_backend" in path.parts:
+                continue
             return True
-        if part.startswith(".env"):
+        if part in EXCLUDE_DIR_NAMES:
+            return True
+        if part.startswith(".env") and part != ".env.example":
             return True
 
     if path.name in EXCLUDE_EXACT_FILES:
         return True
 
-    if path.suffix in EXCLUDE_EXTENSIONS:
+    if path.suffix.lower() in EXCLUDE_EXTENSIONS:
         return True
+
+    for pattern in FORBIDDEN_FILE_PATTERNS:
+        if pattern in path.name:
+            return True
 
     return False
 
 
-def build_release_zip(output_path: Path = OUTPUT_ZIP) -> tuple[Path, int, int, str]:
-    """Builds the release ZIP file and returns (path, file_count, size_bytes, sha256)."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+import re
 
-    # Temporary removal of existing zip
+LIVE_TOKEN_REGEXES = [
+    re.compile(rb"sk-ant-[A-Za-z0-9_-]{30,}"),
+    re.compile(rb"ghp_[A-Za-z0-9_]{30,}"),
+    re.compile(rb"sq0csp-[A-Za-z0-9_-]{30,}"),
+]
+
+
+def scan_file_for_secrets(file_path: Path) -> None:
+    """Scans individual file for leaked secrets, private keys, or personal paths."""
+    if file_path.suffix.lower() in {".pem", ".pfx", ".p12", ".keystore"}:
+        raise ValueError(f"Secret Scan Violation: Private key/certificate file included: {file_path}")
+
+    binary_suffixes = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".woff", ".woff2", ".ttf", ".eot", ".zip", ".tar", ".gz"}
+    if file_path.suffix.lower() in binary_suffixes:
+        return
+
+    try:
+        content = file_path.read_bytes()
+    except Exception:
+        return
+
+    for pattern in FORBIDDEN_CONTENT_PATTERNS:
+        if pattern in content:
+            raise ValueError(f"Secret Scan Violation: Forbidden pattern '{pattern.decode()}' found in {file_path}")
+
+    for token_regex in LIVE_TOKEN_REGEXES:
+        if token_regex.search(content):
+            raise ValueError(f"Secret Scan Violation: Live secret token pattern found in {file_path}")
+
+
+def bake_release_config(store_id: str | None = None, product_id: str | None = None) -> None:
+    """Updates release_config.json before archive packaging."""
+    cfg_file = ROOT_DIR / "src" / "blockhost_backend" / "release_config.json"
+    data = {}
+    if cfg_file.is_file():
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    if store_id:
+        try:
+            data["store_id"] = int(store_id)
+        except ValueError:
+            data["store_id"] = store_id
+
+    if product_id:
+        try:
+            data["product_id"] = int(product_id)
+        except ValueError:
+            data["product_id"] = product_id
+
+    cfg_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def build_release_zip(
+    output_path: Path = OUTPUT_ZIP,
+    store_id: str | None = None,
+    product_id: str | None = None,
+) -> Tuple[Path, int, int, str]:
+    """Assembles and verifies the commercial release ZIP package."""
+    bake_release_config(store_id, product_id)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
         output_path.unlink()
 
-    file_count = 0
-    total_uncompressed_bytes = 0
+    file_entries: List[Tuple[int, str]] = []  # (size, arcname)
+    total_raw_bytes = 0
 
     print("=================================================================")
-    print(" 📦 Building BlockHost Pro Self-Hosted Kit for Lemon Squeezy")
-    print(f" Source Root: {ROOT_DIR}")
-    print(f" Target Zip : {output_path}")
+    print(" 📦 BlockHost Pro — Lemon Squeezy Commercial Release Packager")
+    print(f" Source Root : {ROOT_DIR}")
+    print(f" Target Zip  : {output_path}")
     print("=================================================================")
 
-    with zipfile.ZipFile(output_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipf:
-        # 1. Package BlockHost backend & root essentials
-        for root, dirs, files in os.walk(ROOT_DIR):
+    # 1. Collect core root release files
+    root_files_whitelist = [
+        "Dockerfile.pro-release",
+        "docker-compose.pro.yml",
+        "start.sh",
+        "start.ps1",
+        "BUYER_README.md",
+        "LICENSE-COMMERCIAL.md",
+        "PRODUCT_DESCRIPTION.md",
+        "REFUND_AND_SUPPORT.md",
+        "PRIVACY.md",
+        "pyproject.toml",
+        "alembic.ini",
+    ]
+
+    # Directories in blockhost to include
+    include_directories = [
+        ROOT_DIR / "src",
+        ROOT_DIR / "scripts",
+        ROOT_DIR / "deploy",
+        ROOT_DIR / "docs",
+        ROOT_DIR / "alembic",
+    ]
+
+    files_to_pack: List[Tuple[Path, str]] = []  # (file_path, arcname)
+
+    for fname in root_files_whitelist:
+        fpath = ROOT_DIR / fname
+        if fpath.is_file():
+            files_to_pack.append((fpath, f"blockhost-pro-kit/{fname}"))
+
+    for inc_dir in include_directories:
+        if not inc_dir.is_dir():
+            continue
+        for root, dirs, files in os.walk(inc_dir):
             root_path = Path(root)
-            
-            # Prune directories in place
-            dirs[:] = [d for d in dirs if not should_exclude(root_path / d)]
-
+            dirs[:] = [d for d in dirs if not is_excluded_path(root_path / d)]
             for file in sorted(files):
                 file_path = root_path / file
-                if should_exclude(file_path):
+                if is_excluded_path(file_path):
                     continue
+                rel = file_path.relative_to(ROOT_DIR)
+                files_to_pack.append((file_path, f"blockhost-pro-kit/{rel}"))
 
-                rel_path = file_path.relative_to(ROOT_DIR)
-                arcname = Path("blockhost-pro-kit") / rel_path
+    # 2. Package BlockHost Studio (if available)
+    if STUDIO_DIR.is_dir():
+        print(f" Integrating BlockHost Studio from {STUDIO_DIR}...")
+        studio_includes = ["frontend", "backend", "docker", "pyproject.toml", "requirements.txt", "alembic.ini", "alembic", "README.md"]
+        for item in studio_includes:
+            item_path = STUDIO_DIR / item
+            if item_path.is_file():
+                if not is_excluded_path(item_path):
+                    files_to_pack.append((item_path, f"blockhost-pro-kit/studio/{item}"))
+            elif item_path.is_dir():
+                for root, dirs, files in os.walk(item_path):
+                    root_path = Path(root)
+                    dirs[:] = [d for d in dirs if not is_excluded_path(root_path / d)]
+                    for file in sorted(files):
+                        file_path = root_path / file
+                        if is_excluded_path(file_path):
+                            continue
+                        rel = file_path.relative_to(STUDIO_DIR)
+                        files_to_pack.append((file_path, f"blockhost-pro-kit/studio/{rel}"))
 
-                zipf.write(file_path, arcname=str(arcname))
-                file_count += 1
-                total_uncompressed_bytes += file_path.stat().st_size
+    # 3. Security Scan & Packing
+    print(f" Scanning {len(files_to_pack)} candidate files for secrets and forbidden paths...")
+    with zipfile.ZipFile(output_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipf:
+        for file_path, arcname in files_to_pack:
+            scan_file_for_secrets(file_path)
+            fsize = file_path.stat().st_size
+            zipf.write(file_path, arcname=arcname)
+            file_entries.append((fsize, arcname))
+            total_raw_bytes += fsize
 
-        # 2. Package BlockHost Studio (if present on machine)
-        if STUDIO_DIR.is_dir():
-            print(f" Bundling BlockHost Studio from: {STUDIO_DIR}")
-            for root, dirs, files in os.walk(STUDIO_DIR):
-                root_path = Path(root)
-                dirs[:] = [d for d in dirs if not should_exclude(root_path / d)]
+    zip_size_bytes = output_path.stat().st_size
+    zip_size_mb = zip_size_bytes / (1024 * 1024)
 
-                for file in sorted(files):
-                    file_path = root_path / file
-                    if should_exclude(file_path):
-                        continue
+    # 4. Verification & Constraints
+    MAX_ALLOWED_MB = 30.0
+    if zip_size_mb > MAX_ALLOWED_MB:
+        output_path.unlink()
+        raise RuntimeError(f"Release ZIP size ({zip_size_mb:.2f} MB) exceeds maximum allowed {MAX_ALLOWED_MB} MB limit!")
 
-                    rel_path = file_path.relative_to(STUDIO_DIR)
-                    arcname = Path("blockhost-pro-kit") / "studio" / rel_path
-
-                    zipf.write(file_path, arcname=str(arcname))
-                    file_count += 1
-                    total_uncompressed_bytes += file_path.stat().st_size
-
-    # Compute sha256 of resulting zip
+    # 5. Compute SHA256 Checksum
     hasher = hashlib.sha256()
     with open(output_path, "rb") as f:
         while chunk := f.read(65536):
             hasher.update(chunk)
     zip_sha256 = hasher.hexdigest()
-    zip_size_bytes = output_path.stat().st_size
 
-    print("\n✅ Commercial Release Archive Created Successfully!")
-    print(f" Total files bundled  : {file_count}")
-    print(f" Raw content size     : {total_uncompressed_bytes / (1024*1024):.2f} MB")
-    print(f" Compressed ZIP size  : {zip_size_bytes / (1024*1024):.2f} MB")
+    # 6. Print Audit Report & Top 20 Largest Files
+    file_entries.sort(key=lambda x: x[0], reverse=True)
+    print("\n-----------------------------------------------------------------")
+    print(" 📊 TOP 20 LARGEST FILES INCLUDED IN ZIP:")
+    print("-----------------------------------------------------------------")
+    for size, name in file_entries[:20]:
+        print(f"  {size / 1024:>8.1f} KB  |  {name}")
+    print("-----------------------------------------------------------------")
+
+    print("\n✅ Lemon Squeezy Commercial Release Archive Built Successfully!")
+    print(f" Total files bundled  : {len(file_entries)}")
+    print(f" Raw uncompressed     : {total_raw_bytes / (1024*1024):.2f} MB")
+    print(f" Compressed ZIP size  : {zip_size_mb:.2f} MB (Target < 30 MB)")
     print(f" SHA-256 Checksum     : {zip_sha256}")
-    print(f" Destination          : {output_path}")
+    print(f" Artifact Path        : {output_path}")
 
-    return output_path, file_count, zip_size_bytes, zip_sha256
+    return output_path, len(file_entries), zip_size_bytes, zip_sha256
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Lemon Squeezy Release Packager")
+    parser.add_argument("--store-id", help="Lemon Squeezy Store ID", default=os.getenv("LEMON_STORE_ID"))
+    parser.add_argument("--product-id", help="Lemon Squeezy Product ID", default=os.getenv("LEMON_PRODUCT_ID"))
+    parser.add_argument("--out", help="Output zip path", default=str(OUTPUT_ZIP))
+    args = parser.parse_args()
+
+    build_release_zip(
+        output_path=Path(args.out),
+        store_id=args.store_id,
+        product_id=args.product_id,
+    )
 
 
 if __name__ == "__main__":
-    build_release_zip()
+    main()

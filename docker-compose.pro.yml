@@ -8,8 +8,6 @@
 # 4. BlockHost Pro API Gateway (FastAPI with Cython .so binaries)
 # ==============================================================================
 
-version: "3.8"
-
 services:
   postgres:
     image: postgres:16-alpine
@@ -24,9 +22,9 @@ services:
       - pro-net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-blockhost} -d ${POSTGRES_DB:-blockhost}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      interval: 3s
+      timeout: 3s
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -38,11 +36,12 @@ services:
       - pro-net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 3s
+      interval: 3s
+      timeout: 2s
       retries: 5
 
   migrate:
+    image: blockhost-pro:latest
     build:
       context: .
       dockerfile: Dockerfile.pro-release
@@ -57,6 +56,7 @@ services:
     command: ["sh", "-c", "echo 'Database migration completed'"]
 
   api:
+    image: blockhost-pro:latest
     build:
       context: .
       dockerfile: Dockerfile.pro-release
@@ -66,10 +66,12 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-blockhost}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-blockhost}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET}
-      AGENT_SECRET: ${AGENT_SECRET}
+      JWT_SECRET_KEY: ${JWT_SECRET:-${JWT_SECRET_KEY:-bh_jwt_secret_32_characters_random_key}}
+      JWT_SECRET: ${JWT_SECRET:-${JWT_SECRET_KEY:-bh_jwt_secret_32_characters_random_key}}
+      WORKER_AGENT_TOKEN: ${AGENT_SECRET:-${WORKER_AGENT_TOKEN:-bh_agent_token_32_characters_random}}
+      AGENT_SECRET: ${AGENT_SECRET:-${WORKER_AGENT_TOKEN:-bh_agent_token_32_characters_random}}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-${AGENT_SECRET:-bh_internal_token_32_characters_rnd}}
       BLOCKHOST_LICENSE_KEY: ${BLOCKHOST_LICENSE_KEY}
-      APP_ENV: production
       PORT: "8000"
     volumes:
       - blockhost_data:/app/data
@@ -85,9 +87,9 @@ services:
       - pro-net
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/ping || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 networks:
   pro-net:

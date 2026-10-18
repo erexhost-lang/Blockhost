@@ -77,8 +77,13 @@ bh status
 
 ## 🛡️ License & Activation Notes
 
-- **Activation Limit:** Your commercial license allows up to **3 active servers** (e.g., Production VPS, Staging, and Local Dev).
-- **72-Hour Offline Resiliency:** Once activated, your server caches a signed validation token. Brief internet outages, DNS glitches, or maintenance windows will never interrupt your running server.
-- **Support:** Need assistance with your license or deployment? Contact support with your Lemon Squeezy Order Number at `support@blockhost.io`.
+- **One-Time Purchase:** No monthly fees to BlockHost. Get additional licenses or manage orders at: [https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro](https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro)
+- **Activation Limit:** Your commercial license allows up to **3 concurrent active servers** (e.g., Production VPS, Staging, and Local Dev).
+- **Moving Servers:** To decommission or move an activation to a new server, run:
+  ```bash
+  python -m blockhost_backend.services.license_guard deactivate
+  ```
+- **72-Hour Offline Resiliency:** Once activated, your server caches a signed validation token and re-validates at most once every 24 hours. Brief internet outages, DNS glitches, or maintenance windows will never interrupt your running server.
+- **Support & Refunds:** Need assistance or want to claim your 14-day money-back guarantee? Contact support with your Lemon Squeezy Order Number at `support@blockhost.io`.
 
-Refer to [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) for full licensing terms and conditions.
+Refer to [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) for full licensing terms and [`docs/PRICING_AND_UPDATES.md`](docs/PRICING_AND_UPDATES.md) for update policies.

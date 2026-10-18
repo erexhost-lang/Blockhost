@@ -148,6 +148,8 @@ def create_app() -> FastAPI:
     app.include_router(internal_routes.router, prefix="/api")
     app.include_router(wake_proxy_routes.router, prefix="/api")
     app.include_router(jwks_routes.router, prefix="/api")
+    from blockhost_backend.api import lemon_webhook
+    app.include_router(lemon_webhook.router)
 
     return app
 

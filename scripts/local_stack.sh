@@ -5,9 +5,10 @@
 #   blockhost-up status   show what's running
 set -u
 
-BLOCKHOST_DIR="/home/seems/blockhost"
-STUDIO_DIR="/home/seems/trivia/pylovable"
-VPS_DIR="/home/seems/blockhost-vps"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BLOCKHOST_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+STUDIO_DIR="${HOME}/trivia/pylovable"
+VPS_DIR="${HOME}/blockhost-vps"
 LOGDIR="/tmp"
 
 bh_port_up() { curl -s -m 2 -o /dev/null "http://127.0.0.1:$1" ; }

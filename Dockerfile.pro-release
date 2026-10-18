@@ -19,20 +19,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install build dependencies
 RUN pip install --no-cache-dir uv cython setuptools
 
-# Copy dependencies and application source
-COPY pyproject.toml uv.lock ./
+# Copy package specifications and source
+COPY pyproject.toml ./
 COPY src ./src
 COPY scripts ./scripts
 COPY alembic ./alembic
 COPY alembic.ini ./
 
-# Install Python requirements
+# Install project third-party dependencies
 RUN uv pip install --system --no-cache-dir .
 
 # Compile proprietary modules into .so C-extensions
 RUN python scripts/compile_core.py build_ext --inplace
 
-# Purge source .py and generated .c files for proprietary modules
+# Purge source .py, .c, .pyc and site-packages copies for proprietary modules
 RUN rm -f \
     src/blockhost_backend/api/deployments.py \
     src/blockhost_backend/api/deployments.c \
@@ -44,6 +44,11 @@ RUN rm -f \
     src/blockhost_agent/evacuator.c \
     src/blockhost_backend/services/license_guard.py \
     src/blockhost_backend/services/license_guard.c && \
+    rm -rf /usr/local/lib/python3.11/site-packages/blockhost_backend \
+           /usr/local/lib/python3.11/site-packages/blockhost_agent \
+           /usr/local/lib/python3.11/site-packages/blockhost_backend-*.dist-info && \
+    find /app -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true && \
+    find /app -name "*.pyc" -delete 2>/dev/null || true && \
     rm -rf build/
 
 # ==============================================================================

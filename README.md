@@ -3,6 +3,12 @@
 > **The Central Compute, Ingress, and Identity Backbone of the Blockhost Ecosystem.**  
 > *Deploy Docker Web Apps, Managed Databases, and High-Density Game Servers with Heroku simplicity, zero-downtime blue/green cutovers, and instant TLS.*
 
+[![Buy on Lemon Squeezy](https://img.shields.io/badge/Lemon%20Squeezy-Get%20BlockHost%20Pro%20Kit%20($49%20One--Time)-blue?style=for-the-badge&logo=lemon)](https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro)
+
+> [!TIP]
+> **Commercial Self-Hosted Release Available:** Want to self-host your own cloud on any VPS or local machine?  
+> Get the **[BlockHost Pro Kit on Lemon Squeezy](https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro)** (100% One-Time Purchase, Unlimited Personal & Client Apps, Cython C-compiled binaries, 1-Click Multi-OS Installer).
+
 ---
 
 ## 🌐 The Blockhost Ecosystem at a Glance

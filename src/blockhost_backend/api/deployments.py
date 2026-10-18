@@ -121,7 +121,7 @@ class DeploymentOut(BaseModel):
     deploy_webhook_token: str | None = None
     template_id: str | None = None
 
-    @computed_field
+    @computed_field(return_type=str | None)
     @property
     def default_domain(self) -> str | None:
         import os
@@ -138,7 +138,7 @@ class DeploymentOut(BaseModel):
             return f"{ip}:{self.host_port}"
         return f"{str(self.id)[:12]}.localhost"
 
-    @computed_field
+    @computed_field(return_type=str | None)
     @property
     def public_url(self) -> str | None:
         import os
@@ -159,7 +159,7 @@ class DeploymentOut(BaseModel):
             return f"https://{dom}" if dom else None
         return None
 
-    @computed_field
+    @computed_field(return_type=str | None)
     @property
     def webhook_url(self) -> str | None:
         if not self.deploy_webhook_token:
@@ -169,7 +169,7 @@ class DeploymentOut(BaseModel):
         base = getattr(settings, "api_public_url", None) or (f"https://{settings.public_app_base_domain}" if settings.public_app_base_domain else "http://localhost:8000")
         return f"{base.rstrip('/')}/api/apps/{self.id}/webhook?token={self.deploy_webhook_token}"
 
-    @computed_field
+    @computed_field(return_type=int)
     @property
     def cooldown_remaining(self) -> int:
         return get_cooldown_remaining(f"rl:deploy:{self.id}")

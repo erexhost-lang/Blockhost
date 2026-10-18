@@ -31,9 +31,14 @@ ext_modules = [
 
 setup(
     name="blockhost-pro-core",
+    package_dir={"": "src"},
     ext_modules=cythonize(
         ext_modules,
-        compiler_directives={"language_level": "3"},
+        compiler_directives={
+            "language_level": "3",
+            "annotation_typing": False,
+            "emit_code_comments": False,
+        },
         build_dir="build",
     ),
 )
