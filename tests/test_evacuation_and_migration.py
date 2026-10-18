@@ -380,3 +380,118 @@ def test_api_migrate_user_endpoint(mock_db):
         data = resp.json()
         assert data["status"] == "completed"
         assert data["apps_migrated"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 4. Security Hardening Tests
+# ---------------------------------------------------------------------------
+
+def test_harden_ssh_lock_and_unlock():
+    from blockhost_agent.agent import app as agent_app, verify_token
+    agent_app.dependency_overrides[verify_token] = lambda: "valid_token"
+    agent_client = TestClient(agent_app)
+
+    with patch("subprocess.run") as mock_subproc:
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="ok")
+
+        # 1. Lock SSH
+        resp = agent_client.post("/agent/users/testuser123/lock-ssh")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert data["locked"] is True
+
+        # Verify exact hardening commands executed
+        calls = [c[0][0] for c in mock_subproc.call_args_list]
+        assert ["usermod", "-L", "-e", "1", "testuser123"] in calls
+        assert ["usermod", "-s", "/usr/sbin/nologin", "testuser123"] in calls
+        assert ["pkill", "-KILL", "-u", "testuser123"] in calls
+
+        mock_subproc.reset_mock()
+
+        # 2. Unlock SSH
+        resp2 = agent_client.post("/agent/users/testuser123/unlock-ssh")
+        assert resp2.status_code == 200
+        data2 = resp2.json()
+        assert data2["status"] == "ok"
+        assert data2["unlocked"] is True
+
+        calls2 = [c[0][0] for c in mock_subproc.call_args_list]
+        assert ["usermod", "-U", "-e", "", "-s", "/bin/bash", "testuser123"] in calls2
+
+        # 3. Invalid username rejected
+        resp_bad = agent_client.post("/agent/users/bad;user$/lock-ssh")
+        assert resp_bad.status_code == 400
+
+
+def test_encrypted_archive_creation_and_restoration(tmp_path):
+    user_id = f"test_enc_{uuid.uuid4().hex[:8]}"
+    app_id = f"app_enc_{uuid.uuid4().hex[:8]}"
+    enc_key = "super_secret_per_archive_key_123"
+
+    fake_vols_dir = tmp_path / "volumes"
+    app_vol = fake_vols_dir / app_id
+    app_vol.mkdir(parents=True)
+    (app_vol / "secret.env").write_text("DATABASE_URL=postgres://secret")
+
+    with (
+        patch("blockhost_agent.evacuator.upload_to_hetzner", return_value=True),
+        patch("blockhost_agent.evacuator.download_from_hetzner", return_value=True),
+    ):
+        # 1. Create encrypted archive
+        archive_res = create_node_archive(
+            user_id=user_id,
+            app_ids=[app_id],
+            include_dbs=False,
+            custom_volumes_dir=fake_vols_dir,
+            encryption_key=enc_key,
+        )
+
+        assert archive_res["status"] == "success"
+        assert archive_res["encrypted"] is True
+        assert archive_res["archive_name"].endswith(".tar.zst.enc")
+        enc_file_path = Path(archive_res["archive_path"])
+        assert enc_file_path.exists()
+
+        # Intermediate unencrypted archive must NOT exist
+        raw_path = enc_file_path.with_suffix("")
+        assert not raw_path.exists()
+
+        # 2. Restore with correct key
+        target_vols = tmp_path / "restored_enc_volumes"
+        restore_res = restore_node_archive(
+            user_id=user_id,
+            archive_url=str(enc_file_path),
+            custom_volumes_dir=target_vols,
+            encryption_key=enc_key,
+        )
+        assert restore_res["status"] == "success"
+        restored_secret = target_vols / app_id / "secret.env"
+        assert restored_secret.exists()
+        assert restored_secret.read_text() == "DATABASE_URL=postgres://secret"
+
+        # 3. Restore with missing key must fail
+        with pytest.raises((Exception, ValueError)):
+            restore_node_archive(
+                user_id=user_id,
+                archive_url=str(enc_file_path),
+                custom_volumes_dir=tmp_path / "fail_vols",
+                encryption_key=None,
+            )
+
+
+def test_prevent_reclaimable_node_reassignment(mock_db):
+    user = _make_user()
+    vps_node = _make_node(node_type=NodeType.DEDICATED_VPS, owner_id=user.id)
+    vps_node.status = NodeState.reclaimable
+
+    mock_db.execute.return_value.scalars.return_value.first.return_value = vps_node
+
+    from blockhost_backend.api.deployments import resolve_deployment_target
+    from fastapi import HTTPException
+
+    # Dedicated VPS in reclaimable state must NOT be assigned to user
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_deployment_target(user, 512, mock_db)
+    assert exc_info.value.status_code == 400
+    assert "reclaimable state" in exc_info.value.detail

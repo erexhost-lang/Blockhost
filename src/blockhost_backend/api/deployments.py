@@ -267,11 +267,22 @@ def resolve_deployment_target(
             select(Node).where(
                 Node.owner_user_id == user_id,
                 Node.node_type.in_([NodeType.DEDICATED_VPS, "DEDICATED_VPS"]),
-                Node.status.in_([NodeState.online, "online", "ONLINE"]),
             )
         ).scalars().first()
 
         if vps_node:
+            vps_status = str(getattr(vps_node.status, "value", vps_node.status)).lower()
+            if vps_status in ("reclaimable", "node_state.reclaimable"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Dedicated VPS node is in reclaimable state. It must be wiped and re-registered with a new token before deployments can resume.",
+                )
+            if vps_status not in ("online", "node_state.online"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Dedicated VPS node is not online (current status: {vps_node.status}).",
+                )
+
             total_ram = vps_node.total_ram_mb if vps_node.total_ram_mb > 0 else 8192
             if vps_node.allocated_ram_mb + requested_ram_mb > total_ram - 512:
                 raise HTTPException(
@@ -372,11 +383,15 @@ def resolve_deployment_target(
     candidate_nodes = db.execute(
         select(Node).where(
             Node.status.in_([NodeState.online, "online", "ONLINE"]),
+            Node.status.not_in([NodeState.reclaimable, "reclaimable", "RECLAIMABLE"]),
             Node.node_type.in_([NodeType.SHARED_POOL, "SHARED_POOL"]),
             Node.owner_user_id.is_(None),
         ).order_by(Node.allocated_ram_mb.asc(), Node.used_ram_mb.asc())
     ).scalars().all()
-    candidate_nodes = list(candidate_nodes)
+    candidate_nodes = [
+        n for n in candidate_nodes
+        if str(getattr(n.status, "value", n.status)).lower() in ("online", "node_state.online")
+    ]
     candidate_nodes.sort(
         key=lambda n: (getattr(n, "allocated_ram_mb", 0) or 0, getattr(n, "used_ram_mb", 0) or 0)
     )

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import uuid
 from typing import Any
 
@@ -140,6 +141,8 @@ def migrate_user_between_nodes(
     # Create archive on source
     app_ids = [str(a.id) for a in apps]
     archive_res = {}
+    migration_key = secrets.token_urlsafe(32)
+
     try:
         resp = agent_post(
             source_node,
@@ -148,6 +151,7 @@ def migrate_user_between_nodes(
                 "user_id": str(uid),
                 "app_ids": app_ids,
                 "include_dbs": True,
+                "encryption_key": migration_key,
             },
             timeout=180.0,
         )
@@ -161,11 +165,12 @@ def migrate_user_between_nodes(
                 user_id=str(uid),
                 app_ids=app_ids,
                 include_dbs=True,
+                encryption_key=migration_key,
             )
         except Exception as e:
             logger.error("Local evacuator archive failed: %s", e)
 
-    archive_path = archive_res.get("remote_path") or f"/archives/{uid}/latest.tar.zst"
+    archive_path = archive_res.get("remote_path") or f"/archives/{uid}/latest.tar.zst.enc"
 
     # Restore archive on target
     restore_res = {}
@@ -176,6 +181,7 @@ def migrate_user_between_nodes(
             json={
                 "user_id": str(uid),
                 "archive_url": archive_path,
+                "encryption_key": migration_key,
             },
             timeout=180.0,
         )
@@ -188,6 +194,7 @@ def migrate_user_between_nodes(
             restore_res = restore_node_archive(
                 user_id=str(uid),
                 archive_url=archive_path,
+                encryption_key=migration_key,
             )
         except Exception as e:
             logger.error("Local evacuator restore failed: %s", e)

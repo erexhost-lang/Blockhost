@@ -1116,6 +1116,7 @@ class UserArchive(Base):
     node_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("nodes.id"), nullable=True)
     manifest_data: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="completed")
+    encryption_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 

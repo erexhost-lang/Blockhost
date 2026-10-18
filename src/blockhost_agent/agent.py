@@ -2555,6 +2555,7 @@ class CreateArchivePayload(BaseModel):
     db_configs: list[dict] | None = None
     hetzner_host: str | None = None
     hetzner_user: str | None = None
+    encryption_key: str | None = None
 
 
 class RestoreArchivePayload(BaseModel):
@@ -2562,6 +2563,7 @@ class RestoreArchivePayload(BaseModel):
     archive_url: str | None = None
     hetzner_host: str | None = None
     hetzner_user: str | None = None
+    encryption_key: str | None = None
 
 
 @app.post("/agent/evacuation/archive")
@@ -2575,6 +2577,7 @@ def agent_create_node_archive(payload: CreateArchivePayload, _token: str = Depen
             db_configs=payload.db_configs,
             hetzner_host=payload.hetzner_host,
             hetzner_user=payload.hetzner_user,
+            encryption_key=payload.encryption_key,
         )
     except Exception as exc:
         logger.error("Evacuation archive failed for %s: %s", payload.user_id, exc)
@@ -2590,6 +2593,7 @@ def agent_restore_node_archive(payload: RestoreArchivePayload, _token: str = Dep
             archive_url=payload.archive_url,
             hetzner_host=payload.hetzner_host,
             hetzner_user=payload.hetzner_user,
+            encryption_key=payload.encryption_key,
         )
     except Exception as exc:
         logger.error("Evacuation restore failed for %s: %s", payload.user_id, exc)
@@ -2598,12 +2602,48 @@ def agent_restore_node_archive(payload: RestoreArchivePayload, _token: str = Dep
 
 @app.post("/agent/users/{username}/lock-ssh")
 def agent_lock_ssh_user(username: str, _token: str = Depends(verify_token)) -> Any:
+    import re
     import subprocess
+    if not re.match(r"^[a-zA-Z0-9_-]+$", username):
+        raise HTTPException(status_code=400, detail="Invalid username format")
     try:
-        subprocess.run(["usermod", "-L", username], check=True, capture_output=True)
+        # 1. Expire account to block SSH key auth
+        subprocess.run(["usermod", "-L", "-e", "1", username], check=True, capture_output=True)
+        # 2. Block interactive shell logins
+        subprocess.run(["usermod", "-s", "/usr/sbin/nologin", username], check=True, capture_output=True)
+        # 3. Terminate any active SSH/tmux sessions (pkill returns 1 if no process found, which is normal)
+        subprocess.run(["pkill", "-KILL", "-u", username], check=False, capture_output=True)
         return {"status": "ok", "user": username, "locked": True}
     except Exception as exc:
         logger.warning("Could not lock user %s: %s", username, exc)
+        return {"status": "warning", "detail": str(exc)}
+
+
+@app.post("/agent/users/{username}/unlock-ssh")
+def agent_unlock_ssh_user(username: str, _token: str = Depends(verify_token)) -> Any:
+    import re
+    import subprocess
+    if not re.match(r"^[a-zA-Z0-9_-]+$", username):
+        raise HTTPException(status_code=400, detail="Invalid username format")
+    try:
+        # Re-enable account: unlock password, clear expiration date, restore default bash shell
+        subprocess.run(["usermod", "-U", "-e", "", "-s", "/bin/bash", username], check=True, capture_output=True)
+        return {"status": "ok", "user": username, "unlocked": True}
+    except Exception as exc:
+        logger.warning("Could not unlock user %s: %s", username, exc)
+        return {"status": "warning", "detail": str(exc)}
+
+
+@app.post("/agent/system/prune")
+def agent_system_prune(_token: str = Depends(verify_token)) -> Any:
+    """Wipe all stopped containers, networks, images, and volumes on node reclamation."""
+    import subprocess
+    try:
+        cmd = ["docker", "system", "prune", "-af", "--volumes"]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=120)
+        return {"status": "ok", "output": res.stdout}
+    except Exception as exc:
+        logger.warning("docker system prune failed: %s", exc)
         return {"status": "warning", "detail": str(exc)}
 
 

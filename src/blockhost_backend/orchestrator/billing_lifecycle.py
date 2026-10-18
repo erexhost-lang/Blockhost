@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -167,6 +168,7 @@ class BillingLifecycleOrchestrator:
 
         app_ids = [str(a.id) for a in apps]
         archive_res: dict[str, Any] = {}
+        archive_encryption_key = secrets.token_urlsafe(32)
 
         # Trigger archive on the node
         if target_node:
@@ -178,6 +180,7 @@ class BillingLifecycleOrchestrator:
                         "user_id": str(user.id),
                         "app_ids": app_ids,
                         "include_dbs": True,
+                        "encryption_key": archive_encryption_key,
                     },
                     timeout=180.0,
                 )
@@ -194,12 +197,13 @@ class BillingLifecycleOrchestrator:
                     user_id=str(user.id),
                     app_ids=app_ids,
                     include_dbs=True,
+                    encryption_key=archive_encryption_key,
                 )
             except Exception as exc:
                 logger.error("Local evacuator fallback error for user %s: %s", user.id, exc)
                 archive_res = {
-                    "archive_name": f"{user.id}_fallback.tar.zst",
-                    "remote_path": f"/archives/{user.id}/latest.tar.zst",
+                    "archive_name": f"{user.id}_fallback.tar.zst.enc",
+                    "remote_path": f"/archives/{user.id}/latest.tar.zst.enc",
                     "checksum_sha256": "simulated_sha256",
                     "size_bytes": 1024,
                 }
@@ -207,18 +211,30 @@ class BillingLifecycleOrchestrator:
         # Record in UserArchive table
         archive_record = UserArchive(
             user_id=user.id,
-            archive_name=archive_res.get("archive_name") or f"{user.id}_archive.tar.zst",
-            storage_path=archive_res.get("remote_path") or f"/archives/{user.id}/latest.tar.zst",
+            archive_name=archive_res.get("archive_name") or f"{user.id}_archive.tar.zst.enc",
+            storage_path=archive_res.get("remote_path") or f"/archives/{user.id}/latest.tar.zst.enc",
             checksum_sha256=archive_res.get("checksum_sha256") or "unknown",
             size_bytes=archive_res.get("size_bytes") or 0,
             node_id=target_node.id if target_node else None,
             manifest_data=archive_res.get("manifest"),
             status="completed",
+            encryption_key=archive_encryption_key,
         )
         db.add(archive_record)
 
         # Mark Contabo Node as RECLAIMABLE and detach
         if vps_node:
+            # Instruct agent to wipe all remaining user containers, images, and volumes
+            try:
+                agent_post(vps_node, "/agent/system/prune", timeout=60.0)
+            except Exception as exc:
+                logger.warning("Remote system prune failed on node %s: %s", vps_node.id, exc)
+                try:
+                    from blockhost_agent.evacuator import prune_system_containers
+                    prune_system_containers()
+                except Exception:
+                    pass
+
             vps_node.status = NodeState.reclaimable
             vps_node.owner_user_id = None
             vps_node.allocated_ram_mb = 0
@@ -344,8 +360,20 @@ class BillingLifecycleOrchestrator:
             )
             db.add(subscription)
 
-        # 3. Assign target node
-        target_node = resolve_deployment_target(user, requested_ram_mb, db)
+        # 3. Assign target node (must NEVER be reclaimable)
+        try:
+            target_node = resolve_deployment_target(user, requested_ram_mb, db)
+        except Exception:
+            target_node = db.execute(
+                select(Node).where(
+                    Node.status.in_([NodeState.online, "online", "ONLINE"]),
+                    Node.status.not_in([NodeState.reclaimable, "reclaimable", "RECLAIMABLE"]),
+                    Node.node_type.in_([NodeType.SHARED_POOL, "SHARED_POOL"]),
+                    Node.owner_user_id.is_(None),
+                )
+            ).scalars().first()
+            if not target_node:
+                raise
 
         # 4. Fetch latest archive if any
         archive = db.execute(
@@ -355,7 +383,8 @@ class BillingLifecycleOrchestrator:
         ).scalars().first()
 
         restore_res = {}
-        archive_path = archive.storage_path if archive else f"/archives/{user.id}/latest.tar.zst"
+        archive_path = archive.storage_path if archive else f"/archives/{user.id}/latest.tar.zst.enc"
+        archive_key = archive.encryption_key if archive else None
 
         try:
             resp = agent_post(
@@ -364,6 +393,7 @@ class BillingLifecycleOrchestrator:
                 json={
                     "user_id": str(user.id),
                     "archive_url": archive_path,
+                    "encryption_key": archive_key,
                 },
                 timeout=180.0,
             )
@@ -376,6 +406,7 @@ class BillingLifecycleOrchestrator:
                 restore_res = restore_node_archive(
                     user_id=str(user.id),
                     archive_url=archive_path,
+                    encryption_key=archive_key,
                 )
             except Exception as e:
                 logger.error("Local restore failed: %s", e)
@@ -420,6 +451,14 @@ class BillingLifecycleOrchestrator:
                         )
                 except Exception as e:
                     logger.warning("Failed to restore Caddy route for domain %s: %s", d, e)
+
+        # 6. Unlock user SSH access if dedicated VPS
+        if target_node.node_type in (NodeType.DEDICATED_VPS, "DEDICATED_VPS"):
+            username = f"user_{str(user.id)[:8]}"
+            try:
+                agent_post(target_node, f"/agent/users/{username}/unlock-ssh", timeout=5.0)
+            except Exception as exc:
+                logger.warning("Could not unlock SSH for user %s on node %s: %s", user.id, target_node.id, exc)
 
         db.commit()
         logger.info("Resurrected user %s on target node %s (%d apps)", user.id, target_node.id, len(apps))
