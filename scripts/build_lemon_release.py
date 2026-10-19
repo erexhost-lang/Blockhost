@@ -481,16 +481,17 @@ def build_release_zip(
 
     files_to_pack: List[Tuple[Path, str, bytes | None]] = []  # (file_path, arcname, override_content)
 
+    top_folder = f"blockhost-{edition}"
     for fname in root_files_whitelist:
         fpath = ROOT_DIR / fname
         if fpath.is_file():
-            files_to_pack.append((fpath, f"blockhost-pro-kit/{fname}", None))
+            files_to_pack.append((fpath, f"{top_folder}/{fname}", None))
 
     # Add correct license file
     license_src = ROOT_DIR / (f"LICENSE-{edition.upper()}.md")
     if license_src.is_file():
-        files_to_pack.append((license_src, "blockhost-pro-kit/LICENSE.md", None))
-        files_to_pack.append((license_src, f"blockhost-pro-kit/{license_src.name}", None))
+        files_to_pack.append((license_src, f"{top_folder}/LICENSE.md", None))
+        files_to_pack.append((license_src, f"{top_folder}/{license_src.name}", None))
 
     # Directories to include
     include_directories = [
@@ -517,7 +518,7 @@ def build_release_zip(
                 if is_excluded_path(file_path, edition):
                     continue
                 rel = file_path.relative_to(ROOT_DIR)
-                arcname = f"blockhost-pro-kit/{rel}"
+                arcname = f"{top_folder}/{rel}"
 
                 override = None
                 if edition == "personal" and file_path == ROOT_DIR / "src" / "blockhost_backend" / "database" / "schema.py":

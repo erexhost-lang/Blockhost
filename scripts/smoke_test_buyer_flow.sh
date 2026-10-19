@@ -66,7 +66,9 @@ export COMPOSE_PROJECT_NAME="${TEST1_PROJECT}"
 
 cleanup_invalid() {
     echo "Cleaning up Test 1 containers..."
-    if [ -d "${INVALID_DIR}/blockhost-pro-kit" ]; then
+    if [ -d "${INVALID_DIR}/blockhost-${EDITION}" ]; then
+        (cd "${INVALID_DIR}/blockhost-${EDITION}" && COMPOSE_PROJECT_NAME="${TEST1_PROJECT}" docker compose -f docker-compose.pro.yml down -v --remove-orphans 2>/dev/null || true)
+    elif [ -d "${INVALID_DIR}/blockhost-pro-kit" ]; then
         (cd "${INVALID_DIR}/blockhost-pro-kit" && COMPOSE_PROJECT_NAME="${TEST1_PROJECT}" docker compose -f docker-compose.pro.yml down -v --remove-orphans 2>/dev/null || true)
     fi
     rm -rf "${INVALID_DIR}"
@@ -74,7 +76,9 @@ cleanup_invalid() {
 trap cleanup_invalid EXIT
 
 unzip -q "${RELEASE_ZIP}" -d "${INVALID_DIR}"
-cd "${INVALID_DIR}/blockhost-pro-kit"
+KIT_DIR="${INVALID_DIR}/blockhost-${EDITION}"
+[ ! -d "$KIT_DIR" ] && KIT_DIR="${INVALID_DIR}/blockhost-pro-kit"
+cd "$KIT_DIR"
 chmod +x start.sh
 
 # Explicitly inject PYTEST_CURRENT_TEST into the container environment to prove bypass is rejected
@@ -141,7 +145,9 @@ if [ -n "${VALID_KEY}" ] && [ "${VALID_KEY}" != "DEV_BYPASS_TOKEN" ]; then
 
     cleanup_valid() {
         echo "Cleaning up Test 2 containers..."
-        if [ -d "${VALID_DIR}/blockhost-pro-kit" ]; then
+        if [ -d "${VALID_DIR}/blockhost-${EDITION}" ]; then
+            (cd "${VALID_DIR}/blockhost-${EDITION}" && COMPOSE_PROJECT_NAME="${TEST2_PROJECT}" docker compose -f docker-compose.pro.yml down -v --remove-orphans 2>/dev/null || true)
+        elif [ -d "${VALID_DIR}/blockhost-pro-kit" ]; then
             (cd "${VALID_DIR}/blockhost-pro-kit" && COMPOSE_PROJECT_NAME="${TEST2_PROJECT}" docker compose -f docker-compose.pro.yml down -v --remove-orphans 2>/dev/null || true)
         fi
         rm -rf "${VALID_DIR}"
@@ -149,7 +155,9 @@ if [ -n "${VALID_KEY}" ] && [ "${VALID_KEY}" != "DEV_BYPASS_TOKEN" ]; then
     trap cleanup_valid EXIT
 
     unzip -q "${RELEASE_ZIP}" -d "${VALID_DIR}"
-    cd "${VALID_DIR}/blockhost-pro-kit"
+    VALID_KIT_DIR="${VALID_DIR}/blockhost-${EDITION}"
+    [ ! -d "$VALID_KIT_DIR" ] && VALID_KIT_DIR="${VALID_DIR}/blockhost-pro-kit"
+    cd "$VALID_KIT_DIR"
     chmod +x start.sh
 
     echo "Executing 1-click startup script..."

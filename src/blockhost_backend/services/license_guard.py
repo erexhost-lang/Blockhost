@@ -29,7 +29,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-LEMON_SQUEEZY_API_URL = os.getenv("LEMON_SQUEEZY_API_URL") or "https://api.lemonsqueezy.com/v1/licenses"
+LEMON_SQUEEZY_API_URL: str = "https://api.lemonsqueezy.com/v1/licenses"
 OFFLINE_GRACE_PERIOD_SECONDS = 72 * 3600  # 72 hours max offline grace
 ONLINE_REVALIDATE_INTERVAL_SECONDS = 24 * 3600  # re-validate at most once every 24h
 DEV_BYPASS_TOKEN = "DEV_BYPASS_TOKEN"
@@ -516,9 +516,14 @@ def deactivate_license(
 def print_license_error_banner(error_text: str, license_key: Optional[str] = None) -> None:
     masked = mask_license_key(license_key) if license_key else "<not set>"
     checkout_url = get_checkout_url()
+    try:
+        from blockhost_backend.edition import EDITION
+    except ImportError:
+        EDITION = "reseller"
+    edition_label = f"BLOCKHOST {EDITION.upper()}"
     banner = f"""
 ================================================================================
-🚨 BLOCKHOST PRO — COMMERCIAL LICENSE VERIFICATION FAILED
+🚨 {edition_label} — COMMERCIAL LICENSE VERIFICATION FAILED
 ================================================================================
 License Key : {masked}
 Error       : {error_text}

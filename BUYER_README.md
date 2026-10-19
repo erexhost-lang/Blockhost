@@ -85,6 +85,14 @@ BlockHost supports attaching worker nodes (remote VPS or bare metal machines) to
    - **Personal Edition:** Connect up to **3 worker nodes**.
    - **Reseller Edition:** Connect **unlimited worker nodes** with optional automated Contabo, Hetzner, and AWS auto-provisioning.
 
+### ⚠️ Security Notice: Docker Socket Access
+The BlockHost worker node agent (`setup-agent-node.sh`) mounts the host Docker socket (`/var/run/docker.sock`) so that the agent daemon can build container images, spawn customer app containers, allocate ports, manage health checks, and stream build/runtime logs.
+
+**What This Implies:**
+- **Host Root Equivalence:** Mounting `/var/run/docker.sock` gives the container process direct control over the host Docker daemon, which is functionally equivalent to root access on that host.
+- **Dedicated Worker VPS Recommendation:** Always run worker agents on dedicated VPS or bare-metal instances, never on a host that contains sensitive files, credentials, or databases outside the BlockHost container ecosystem.
+- **Tenant Isolation:** Do not run untrusted third-party code on the same server running your control plane management services. Keep worker nodes segregated from control plane nodes.
+
 ---
 
 ## 🌐 Accessing Your Platform & CLI Pairing

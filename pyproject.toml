@@ -58,3 +58,8 @@ dev = [
     "cython>=3.3.0",
     "setuptools>=84.0.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["agent_storage", "build", "dist", ".venv*", "tmp*"]
+

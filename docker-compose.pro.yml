@@ -78,7 +78,6 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       BLOCKHOST_LICENSE_KEY: ${BLOCKHOST_LICENSE_KEY}
-      LEMON_SQUEEZY_API_URL: ${LEMON_SQUEEZY_API_URL:-https://api.lemonsqueezy.com/v1/licenses}
       SOURCE_UPLOADS_DIR: data/source_uploads
       PORT: "8000"
     volumes:

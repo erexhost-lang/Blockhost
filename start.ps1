@@ -103,9 +103,26 @@ docker compose @composeArgs up -d --build
 $adminPrintEmail = (Get-Content ".env" | Where-Object { $_ -match "^ADMIN_EMAIL=(.+)$" } | ForEach-Object { $matches[1].Trim() })
 $adminPrintPass = (Get-Content ".env" | Where-Object { $_ -match "^ADMIN_PASSWORD=(.+)$" } | ForEach-Object { $matches[1].Trim() })
 
+$editionLabel = "PRO"
+if (Test-Path "src/blockhost_backend/edition.py") {
+    $line = Get-Content "src/blockhost_backend/edition.py" | Where-Object { $_ -match '^EDITION\s*=\s*"([^"]+)"' }
+    if ($line) { $editionLabel = $matches[1].ToUpper() }
+} elseif ($PWD.Path -like "*personal*") {
+    $editionLabel = "PERSONAL"
+} elseif ($PWD.Path -like "*reseller*") {
+    $editionLabel = "RESELLER"
+}
+
+$headerLine = "║                BLOCKHOST PRO SELF-HOSTED IS LIVE                  ║"
+if ($editionLabel -eq "PERSONAL") {
+    $headerLine = "║             BLOCKHOST PERSONAL SELF-HOSTED IS LIVE               ║"
+} elseif ($editionLabel -eq "RESELLER") {
+    $headerLine = "║             BLOCKHOST RESELLER SELF-HOSTED IS LIVE               ║"
+}
+
 Write-Host ""
 Write-Host "╔═══════════════════════════════════════════════════════════════════╗" -ForegroundColor Green
-Write-Host "║                BLOCKHOST PRO SELF-HOSTED IS LIVE                  ║" -ForegroundColor Green
+Write-Host $headerLine -ForegroundColor Green
 Write-Host "╠═══════════════════════════════════════════════════════════════════╣" -ForegroundColor Green
 Write-Host "║  API Gateway    : http://localhost:8000                           ║" -ForegroundColor Green
 Write-Host "║  OpenAPI Docs   : http://localhost:8000/docs                      ║" -ForegroundColor Green

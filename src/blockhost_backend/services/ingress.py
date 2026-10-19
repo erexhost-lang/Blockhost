@@ -65,8 +65,18 @@ class IngressService:
 
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                url = f"{self.admin_url}/config/apps/http/servers/srv0/routes"
+                put_url = f"{self.admin_url}/id/domain-{domain}"
+                try:
+                    await client.delete(put_url)
+                except Exception:
+                    pass
+
+                url = f"{self.admin_url}/config/apps/http/servers/srv0/routes/0"
                 resp = await client.post(url, json=route_payload)
+                if resp.status_code not in (200, 201):
+                    url = f"{self.admin_url}/config/apps/http/servers/srv0/routes"
+                    resp = await client.post(url, json=route_payload)
+
                 if resp.status_code in (200, 201):
                     logger.info("Successfully registered Caddy route for %s", domain)
                     return True

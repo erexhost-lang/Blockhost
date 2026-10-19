@@ -94,7 +94,6 @@ ADMIN_EMAIL=admin@blockhost.io
 ADMIN_PASSWORD=${ADMIN_SEC}
 
 BLOCKHOST_LICENSE_KEY=${LICENSE_KEY}
-${LEMON_SQUEEZY_API_URL:+LEMON_SQUEEZY_API_URL=${LEMON_SQUEEZY_API_URL}}
 APP_ENV=production
 EOF
     chmod 600 .env
@@ -118,9 +117,29 @@ docker compose "${COMPOSE_ARGS[@]}" up -d --build
 ADMIN_PRINT_EMAIL=$(grep "^ADMIN_EMAIL=" .env | cut -d '=' -f2- | tr -d ' \r\n"')
 ADMIN_PRINT_PASSWORD=$(grep "^ADMIN_PASSWORD=" .env | cut -d '=' -f2- | tr -d ' \r\n"')
 
+EDITION_LABEL="PRO"
+if [ -f src/blockhost_backend/edition.py ]; then
+    DET_ED=$(grep -E '^EDITION\s*=' src/blockhost_backend/edition.py | cut -d '=' -f2 | tr -d ' "\r\n' || true)
+    if [ -n "$DET_ED" ]; then
+        EDITION_LABEL="${DET_ED^^}"
+    fi
+elif [[ "$PWD" == *"personal"* ]]; then
+    EDITION_LABEL="PERSONAL"
+elif [[ "$PWD" == *"reseller"* ]]; then
+    EDITION_LABEL="RESELLER"
+fi
+
+if [ "$EDITION_LABEL" = "PERSONAL" ]; then
+    HEADER_LINE="║             BLOCKHOST PERSONAL SELF-HOSTED IS LIVE               ║"
+elif [ "$EDITION_LABEL" = "RESELLER" ]; then
+    HEADER_LINE="║             BLOCKHOST RESELLER SELF-HOSTED IS LIVE               ║"
+else
+    HEADER_LINE="║                BLOCKHOST PRO SELF-HOSTED IS LIVE                  ║"
+fi
+
 echo ""
 echo "╔═══════════════════════════════════════════════════════════════════╗"
-echo "║                BLOCKHOST PRO SELF-HOSTED IS LIVE                  ║"
+echo "$HEADER_LINE"
 echo "╠═══════════════════════════════════════════════════════════════════╣"
 echo "║  API Gateway    : http://localhost:8000                           ║"
 echo "║  OpenAPI Docs   : http://localhost:8000/docs                      ║"
