@@ -36,17 +36,17 @@ export default function Viewport01Hero() {
       <div className="my-auto py-12">
         <div className="hud-micro text-vermilion mb-4 flex items-center gap-2">
           <span className="w-1.5 h-1.5 bg-vermilion inline-block" />
-          <span>ZERO-DEVOPS // BARE-METAL VELOCITY</span>
+          <span>BLOCKHOST CLOUD // AGENCY APP HOSTING</span>
         </div>
 
         <h1 className="giant-display text-foreground max-w-7xl">
-          BUILD. HEAL. DEPLOY.
+          BUILD. DEPLOY. OPERATE.
         </h1>
 
         <div className="mt-4 flex flex-col lg:flex-row lg:items-end justify-between gap-8">
           <p className="max-w-xl text-base sm:text-lg text-muted font-mono leading-relaxed">
-            The vertically integrated AI cloud. Build in Studio or our BYOK Terminal CLI.
-            Deploy to bare-metal containers or dedicated Linux VPS in 4 seconds.
+            A hosted developer platform for deploying web apps. Build with BlockHost Studio, deploy with Tiaga,
+            and manage apps and VPS from one BlockHost account.
           </p>
 
           {/* Two Immediate Actions Above The Fold */}

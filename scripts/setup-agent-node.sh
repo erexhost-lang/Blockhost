@@ -210,6 +210,7 @@ REGISTRATION_TOKEN=${TOKEN}
 CONTROL_PLANE_URL=${CONTROL_PLANE_URL}
 NODE_NAME=${NODE_NAME}
 AGENT_PORT=${AGENT_PORT}
+PRODUCTION_MODE=true
 NODE_PUBLIC_IP=$(curl -s https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
 EOF
 chmod 600 /etc/blockhost/agent.env

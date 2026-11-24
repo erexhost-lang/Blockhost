@@ -333,7 +333,7 @@ export default function LifecycleSection() {
             <div className="flex items-center justify-between border-t border-white/10 pt-4 font-mono text-[11px] text-zinc-500">
               <div className="flex items-center gap-1.5">
                 <Activity className="h-3.5 w-3.5 text-emerald-400" />
-                <span>Cluster Status: Healthy (99.99%)</span>
+                <span>Service status: live monitoring not published yet</span>
               </div>
               <div className="text-emerald-400 font-medium">Stage 0{activeStep + 1} of 04</div>
             </div>

@@ -55,8 +55,6 @@ def _reconcile_stuck_deployments() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from blockhost_backend.services.license_guard import enforce_license_on_startup
-    enforce_license_on_startup()
     bootstrap_database()
     bootstrap_application_data()
     _reconcile_stuck_deployments()
@@ -137,27 +135,20 @@ def create_app() -> FastAPI:
     app.include_router(internal_routes.router, prefix="/api")
     app.include_router(wake_proxy_routes.router, prefix="/api")
     app.include_router(jwks_routes.router, prefix="/api")
-    from blockhost_backend.api import lemon_webhook
-    app.include_router(lemon_webhook.router)
+    # Billing and wallet APIs are core parts of BlockHost's hosted platform.
+    from blockhost_backend.api import servers_migration as server_migration_routes
+    from blockhost_backend.api import billing as billing_routes
+    from blockhost_backend.api import platform_billing as platform_billing_routes
+    from blockhost_backend.api import credits as credits_routes
+    from blockhost_backend.api import credits_internal as credits_internal_routes
 
-    # Reseller-only routers
-    from blockhost_backend.edition import EDITION
-    if EDITION == "reseller":
-        try:
-            from blockhost_backend.api import servers_migration as server_migration_routes
-            from blockhost_backend.api import billing as billing_routes
-            from blockhost_backend.api import platform_billing as platform_billing_routes
-            from blockhost_backend.api import credits as credits_routes
-            from blockhost_backend.api import credits_internal as credits_internal_routes
-
-            app.include_router(server_migration_routes.router)
-            app.include_router(billing_routes.router)
-            app.include_router(billing_routes.v1_router)
-            app.include_router(platform_billing_routes.router)
-            app.include_router(credits_routes.router)
-            app.include_router(credits_internal_routes.router, prefix="/api")
-        except ImportError:
-            pass
+    app.include_router(server_migration_routes.router)
+    app.include_router(billing_routes.router)
+    app.include_router(billing_routes.v1_router)
+    app.include_router(platform_billing_routes.router)
+    app.include_router(credits_routes.router)
+    app.include_router(credits_routes.v1_router)
+    app.include_router(credits_internal_routes.router, prefix="/api")
 
     return app
 

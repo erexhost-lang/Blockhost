@@ -33,6 +33,13 @@ export interface PlanInfo {
   features: string[];
 }
 
+export interface PlatformPlanInfo extends PlanInfo {
+  active: boolean;
+  is_custom: boolean;
+  sort_order: number;
+  entitlements: PlanEntitlements;
+}
+
 export interface UsageMetric {
   used: number;
   included: number;
@@ -60,6 +67,9 @@ export interface SubscriptionResponse {
     status: string | null;
     provider: string | null;
     expires_at: string | null;
+    provider_subscription_id?: string | null;
+    cancel_at_period_end?: boolean;
+    grace_period_ends_at?: string | null;
   } | null;
   usage: UsageSummary;
 }
@@ -77,6 +87,21 @@ export interface CreditPack {
   price_id_configured: boolean;
 }
 
+export interface DomainAvailability {
+  domain: string;
+  available: boolean;
+  status: string;
+  premium: boolean;
+  environment: 'sandbox' | 'live';
+  can_purchase: false;
+  purchase_message: string;
+}
+
+export interface DomainSearchResponse {
+  name: string;
+  results: DomainAvailability[];
+}
+
 export interface AppDeployment {
   id: string;
   owner_id: string;
@@ -86,11 +111,20 @@ export interface AppDeployment {
   docker_image?: string | null;
   github_repo_url?: string | null;
   github_branch?: string;
+  build_command?: string | null;
+  start_command?: string | null;
+  install_command?: string | null;
+  output_directory?: string | null;
+  runtime_version?: string | null;
+  health_check_path?: string | null;
+  startup_timeout_seconds?: number;
+  webhook_url?: string | null;
   internal_port: number;
   ram_limit_mb: number;
   cpu_limit: number;
   storage_limit_mb: number;
   state: 'created' | 'building' | 'running' | 'suspended' | 'stopped' | 'error' | 'crash_loop' | string;
+  build_progress?: string | null;
   health_status: string;
   restart_count: number;
   error_message?: string | null;
@@ -195,6 +229,12 @@ export async function apiFetch<T>(endpoint: string, options: RequestInit = {}): 
         errorDetail = data.detail;
       } else if (data.detail && typeof data.detail.message === 'string') {
         errorDetail = data.detail.message;
+      } else if (Array.isArray(data.detail)) {
+        errorDetail = data.detail.map((issue: any) => {
+          const location = Array.isArray(issue?.loc) ? issue.loc.filter(Boolean).join('.') : 'request';
+          const message = typeof issue?.msg === 'string' ? issue.msg : 'Invalid value';
+          return `${location}: ${message}`;
+        }).join('; ') || errorDetail;
       } else if (data.message) {
         errorDetail = data.message;
       }
@@ -223,6 +263,36 @@ export async function apiLogin(email: string, password: string): Promise<{ acces
   return data;
 }
 
+export async function apiVerifyEmail(email: string, otp: string): Promise<{ access_token: string; user: User }> {
+  const data = await apiFetch<{ access_token: string; user: User }>('/api/auth/verify-email', {
+    method: 'POST',
+    body: JSON.stringify({ email, otp }),
+  });
+  setAuth(data.access_token, data.user);
+  return data;
+}
+
+export async function apiResendVerification(email: string): Promise<{ status: string; message: string; development_otp?: string | null }> {
+  return apiFetch('/api/auth/resend-verification', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function apiRequestPasswordReset(email: string): Promise<{ status: string; message: string; development_reset_token?: string }> {
+  return await apiFetch('/api/auth/password-reset/request', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function apiConfirmPasswordReset(token: string, newPassword: string): Promise<{ status: string; message: string }> {
+  return await apiFetch('/api/auth/password-reset/confirm', {
+    method: 'POST',
+    body: JSON.stringify({ token, new_password: newPassword }),
+  });
+}
+
 export async function apiSignup(email: string, password: string, nickname?: string): Promise<any> {
   return await apiFetch('/api/auth/signup', {
     method: 'POST',
@@ -245,8 +315,24 @@ export async function apiGetSubscription(): Promise<SubscriptionResponse> {
   return await apiFetch<SubscriptionResponse>('/api/billing/platform/subscription');
 }
 
+export async function apiGetPlatformPlans(): Promise<PlatformPlanInfo[]> {
+  return apiFetch<PlatformPlanInfo[]>('/api/billing/platform/plans');
+}
+
+export async function apiStartPlatformCheckout(planId: string): Promise<{ checkout_url: string }> {
+  return apiFetch<{ checkout_url: string }>(`/api/billing/platform/checkout/${encodeURIComponent(planId)}`);
+}
+
+export async function apiCancelPlatformSubscription(): Promise<{ scheduled: boolean; effective_at: string | null }> {
+  return apiFetch<{ scheduled: boolean; effective_at: string | null }>('/api/billing/platform/subscription', { method: 'DELETE' });
+}
+
 export async function apiGetCredits(): Promise<CreditBalance> {
   return await apiFetch<CreditBalance>('/api/credits/balance');
+}
+
+export async function apiCheckDomainAvailability(domain: string): Promise<DomainSearchResponse> {
+  return apiFetch<DomainSearchResponse>(`/api/domains/availability?domain=${encodeURIComponent(domain)}`);
 }
 
 export async function apiGetCreditPacks(): Promise<CreditPack[]> {
@@ -287,6 +373,31 @@ export async function apiCreateApp(payload: CreateAppPayload): Promise<AppDeploy
   });
 }
 
+export async function apiUploadAppSource(id: string, file: File): Promise<{ status: string; size_bytes: number }> {
+  const body = new FormData();
+  body.append('file', file);
+  return apiFetch<{ status: string; size_bytes: number }>(`/api/apps/${id}/source`, { method: 'POST', body });
+}
+
+export interface AppSettingsUpdate {
+  build_command?: string | null;
+  start_command?: string | null;
+  install_command?: string | null;
+  output_directory?: string | null;
+  runtime_version?: string | null;
+  health_check_path?: string | null;
+  github_branch?: string | null;
+  internal_port?: number;
+  startup_timeout_seconds?: number;
+}
+
+export async function apiUpdateAppSettings(id: string, settings: AppSettingsUpdate): Promise<AppDeployment> {
+  return apiFetch<AppDeployment>(`/api/apps/${id}/settings`, {
+    method: 'PATCH',
+    body: JSON.stringify(settings),
+  });
+}
+
 export async function apiDeployApp(id: string): Promise<AppDeployment> {
   return await apiFetch<AppDeployment>(`/api/apps/${id}/deploy`, {
     method: 'POST',
@@ -311,8 +422,15 @@ export async function apiDeleteApp(id: string): Promise<void> {
   });
 }
 
-export async function apiGetAppLogs(id: string): Promise<string[] | { logs: string[] }> {
-  return await apiFetch<string[] | { logs: string[] }>(`/api/apps/${id}/logs`);
+export type AppLogType = 'build' | 'runtime' | 'crash';
+
+export async function apiGetAppLogs(
+  id: string,
+  type: AppLogType = 'runtime',
+): Promise<string[] | { lines?: string[]; logs?: string[]; type?: AppLogType; error?: string }> {
+  return await apiFetch<string[] | { lines?: string[]; logs?: string[]; type?: AppLogType; error?: string }>(
+    `/api/apps/${id}/logs?type=${type}`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +438,14 @@ export async function apiGetAppLogs(id: string): Promise<string[] | { logs: stri
 // ---------------------------------------------------------------------------
 export async function apiGetDatabases(): Promise<DatabaseInstance[]> {
   return await apiFetch<DatabaseInstance[]>('/api/databases');
+}
+
+export async function apiGetDatabase(id: string): Promise<DatabaseInstance> {
+  return await apiFetch<DatabaseInstance>(`/api/databases/${id}`);
+}
+
+export async function apiGetDatabaseCredentials(id: string): Promise<{ db_password: string; connection_url: string }> {
+  return apiFetch<{ db_password: string; connection_url: string }>(`/api/databases/${id}/credentials`);
 }
 
 export interface CreateDatabasePayload {

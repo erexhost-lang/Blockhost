@@ -78,6 +78,5 @@ def test_docker_runtime_hardening_options():
     assert call_kwargs["pids_limit"] == 256
     assert call_kwargs["security_opt"] == ["no-new-privileges:true"]
     assert call_kwargs["cap_drop"] == ["ALL"]
-    assert "NET_BIND_SERVICE" in call_kwargs["cap_add"]
-    assert "CHOWN" in call_kwargs["cap_add"]
+    assert "cap_add" not in call_kwargs
     assert call_kwargs["memswap_limit"] == "512m"

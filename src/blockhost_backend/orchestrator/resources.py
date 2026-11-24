@@ -152,7 +152,7 @@ def get_effective_server_resource_limits(
     try:
         from blockhost_backend.edition import EDITION
     except ImportError:
-        EDITION = "reseller"
+        EDITION = "hosted"
 
     if EDITION == "personal":
         cfg = getattr(server, "mc_config", None) or {}

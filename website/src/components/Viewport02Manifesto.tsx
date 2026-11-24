@@ -57,8 +57,7 @@ export default function Viewport02Manifesto() {
               They don&apos;t talk to production.
             </h3>
             <p className="hud-micro text-muted normal-case font-mono text-xs leading-relaxed">
-              Coding editors don&apos;t know what happened to your live server. When production crashes at 2 AM, Railway just logs a 500 error.
-              Our CLI and AutoHealer daemon know your live hypervisor memory, capture tracebacks, and hot-patch crashes in 14ms.
+              Hosting is more than a successful build. BlockHost brings app deployment, VPS management, Studio, and Tiaga under one account.
             </p>
           </div>
 
@@ -68,11 +67,10 @@ export default function Viewport02Manifesto() {
               CONTRAST 03 // VS. HOSTINGER VPS
             </div>
             <h3 className="font-display font-bold text-xl text-foreground uppercase">
-              They hike renewals by 200%.
+              One account for apps and compute.
             </h3>
             <p className="hud-micro text-muted normal-case font-mono text-xs leading-relaxed">
-              Legacy VPS hosts dump you into an unconfigured Ubuntu terminal, lack automated SSL/firewalls, and shock you with renewal markups.
-              We give you a pre-wired AI agent inside every bare-metal VPS at flat, month-to-month pricing with zero renewal traps.
+              BlockHost offers VPS alongside app hosting. Availability, provider, recurring price, and support terms depend on the published catalog and are shown before purchase.
             </p>
           </div>
         </div>

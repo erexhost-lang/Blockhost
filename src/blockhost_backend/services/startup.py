@@ -116,16 +116,11 @@ def bootstrap_application_data() -> None:
         logger.warning("Error bootstrapping admin user: %s", exc)
     try:
         with _startup_advisory_lock():
-            from blockhost_backend.edition import EDITION
-            if EDITION == "reseller":
-                try:
-                    seed_default_billing_plans(db)
-                    from blockhost_backend.services.platform_billing import seed_platform_plans
-                    seed_platform_plans(db)
-                    from blockhost_backend.api.credits_internal import seed_model_prices
-                    seed_model_prices(db)
-                except ImportError:
-                    pass
+            seed_default_billing_plans(db)
+            from blockhost_backend.services.platform_billing import seed_platform_plans
+            seed_platform_plans(db)
+            from blockhost_backend.api.credits_internal import seed_model_prices
+            seed_model_prices(db)
             reconciled = reconcile_server_runtime_state(db)
             if reconciled:
                 logger.warning(

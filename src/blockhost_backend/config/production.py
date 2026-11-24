@@ -36,6 +36,11 @@ def validate_production_settings(settings: Settings) -> None:
 
     errors: list[str] = []
 
+    if settings.dev_expose_email_otp:
+        errors.append("DEV_EXPOSE_EMAIL_OTP must be false in production")
+    if settings.dev_expose_password_reset_token:
+        errors.append("DEV_EXPOSE_PASSWORD_RESET_TOKEN must be false in production")
+
     if settings.database_url.startswith("sqlite"):
         errors.append("DATABASE_URL must be PostgreSQL when PRODUCTION_MODE=true")
 

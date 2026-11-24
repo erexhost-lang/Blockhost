@@ -55,6 +55,7 @@ def _make_user(
     u.plan_tier = plan_tier
     u.plan = plan
     u.ai_credits_balance = ai_credits
+    u.blockcoin_balance = ai_credits
     u.is_admin = False
     return u
 
@@ -354,6 +355,37 @@ def test_router_hobby_limits():
     assert getattr(target_node, "_auto_sleep", False) is False
 
 
+def test_deployment_requires_online_shared_worker():
+    from fastapi import HTTPException
+
+    user = _make_user(plan="PRO", plan_tier=PlanTier.HOBBY)
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalars.return_value.first.return_value = None
+    mock_db.execute.return_value.scalars.return_value.all.return_value = []
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_deployment_target(user, 256, mock_db)
+
+    assert exc_info.value.status_code == 503
+    assert "No online shared worker is configured" in exc_info.value.detail
+
+
+def test_deployment_does_not_overcommit_full_shared_worker():
+    from fastapi import HTTPException
+
+    user = _make_user(plan="PRO", plan_tier=PlanTier.HOBBY)
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalars.return_value.first.return_value = None
+    full_node = _make_node(total_ram_mb=8192, allocated_ram_mb=7800)
+    mock_db.execute.return_value.scalars.return_value.all.return_value = [full_node]
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_deployment_target(user, 256, mock_db)
+
+    assert exc_info.value.status_code == 503
+    assert "safe RAM limit" in exc_info.value.detail
+
+
 # ---------------------------------------------------------------------------
 # 3. AI Credit Metering & Pre-Flight Checks
 # ---------------------------------------------------------------------------
@@ -387,8 +419,9 @@ def test_api_credits_meter_prompt_managed_fast_model(mock_db):
     assert resp.status_code == 200
     data = resp.json()
     assert data["mode"] == "managed"
-    assert data["charged_credits"] == 1
-    assert data["balance"] == 49
+    assert data["charged_credits"] == 0
+    assert data["estimated_credits"] == 1
+    assert data["balance"] == 50
 
 
 def test_api_credits_meter_prompt_managed_heavy_model(mock_db):
@@ -404,8 +437,9 @@ def test_api_credits_meter_prompt_managed_heavy_model(mock_db):
     assert resp.status_code == 200
     data = resp.json()
     assert data["mode"] == "managed"
-    assert data["charged_credits"] == 5
-    assert data["balance"] == 45
+    assert data["charged_credits"] == 0
+    assert data["estimated_credits"] == 5
+    assert data["balance"] == 50
 
 
 def test_api_credits_meter_prompt_exhausted_returns_402(mock_db):
@@ -421,5 +455,5 @@ def test_api_credits_meter_prompt_exhausted_returns_402(mock_db):
     assert resp.status_code == 402
     data = resp.json()["detail"]
     assert data["error"] == "insufficient_ai_credits"
-    assert "500 credits" in data["message"]
-    assert data["topup_pack"] == "$6 (500 credits)"
+    assert "600 credits" in data["message"]
+    assert data["topup_pack"] == "$6 (600 credits)"

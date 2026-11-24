@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { apiLogin } from '@/lib/api';
+import { apiLogin, apiResendVerification, apiVerifyEmail } from '@/lib/api';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -11,6 +11,10 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [verificationPending, setVerificationPending] = useState(false);
+  const [otp, setOtp] = useState('');
+  const [resending, setResending] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -20,28 +24,46 @@ export default function LoginPage() {
     }
     setLoading(true);
     setError(null);
+    setMessage(null);
     try {
       await apiLogin(email, password);
       router.push('/dashboard');
     } catch (err: any) {
-      setError(err?.message || 'AUTHENTICATION REJECTED: INVALID CREDENTIALS.');
+      if (err?.message?.toLowerCase().includes('email not verified')) {
+        setVerificationPending(true);
+        setMessage(`Verification code sent to ${email}. Enter the 6-digit code to continue.`);
+      } else {
+        setError(err?.message || 'AUTHENTICATION REJECTED: INVALID CREDENTIALS.');
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  const fillDevAccount = async () => {
-    setEmail('dev@laptop.dev');
-    setPassword('devpass123');
+  const handleVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
     setLoading(true);
     setError(null);
     try {
-      await apiLogin('dev@laptop.dev', 'devpass123');
+      await apiVerifyEmail(email, otp);
       router.push('/dashboard');
     } catch (err: any) {
-      setError(err?.message || 'DEV AUTHENTICATION REJECTED.');
+      setError(err?.message || 'The verification code is invalid or expired.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleResend = async () => {
+    setResending(true);
+    setError(null);
+    try {
+      const result = await apiResendVerification(email);
+      setMessage(result.message || `If ${email} is awaiting verification, a new code was sent.`);
+    } catch (err: any) {
+      setError(err?.message || 'Could not resend the verification code.');
+    } finally {
+      setResending(false);
     }
   };
 
@@ -61,7 +83,7 @@ export default function LoginPage() {
           <span>BLOCKHOST // SYS.AUTH</span>
         </Link>
         <div className="hud-micro text-muted">
-          SECURITY PROTOCOL: GVISOR ENCLAVE // TLS 1.3
+          SECURE ACCOUNT ACCESS
         </div>
       </div>
 
@@ -87,8 +109,43 @@ export default function LoginPage() {
               [ ERROR ]: {error}
             </div>
           )}
+          {message && (
+            <div role="status" className="mb-6 p-3 border border-hairline bg-white/5 text-foreground hud-micro">
+              {message}
+            </div>
+          )}
 
-          {/* Form */}
+          {verificationPending ? (
+          <form onSubmit={handleVerify} className="space-y-5">
+            <div>
+              <label htmlFor="verification-code" className="block hud-micro text-muted mb-1.5 font-bold">
+                EMAIL VERIFICATION CODE
+              </label>
+              <input
+                id="verification-code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                value={otp}
+                onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                required
+                className="w-full bg-[#121212] border border-hairline px-3.5 py-3 text-center text-lg tracking-[0.3em] text-foreground focus:border-foreground focus:outline-none font-mono"
+              />
+            </div>
+            <button type="submit" disabled={loading || otp.length !== 6} className="w-full btn-brutalist-vermilion py-3 text-xs font-bold disabled:opacity-50">
+              {loading ? '[ VERIFYING... ]' : '[ VERIFY EMAIL AND CONTINUE ]'}
+            </button>
+            <button type="button" onClick={handleResend} disabled={resending} className="w-full btn-brutalist py-3 text-xs font-bold disabled:opacity-50">
+              {resending ? '[ SENDING... ]' : '[ RESEND VERIFICATION CODE ]'}
+            </button>
+            <button type="button" onClick={() => { setVerificationPending(false); setOtp(''); setMessage(null); setError(null); }} className="w-full text-xs text-muted hover:text-foreground py-2">
+              Return to login
+            </button>
+          </form>
+          ) : (
           <form onSubmit={handleSubmit} className="space-y-5">
             <div>
               <label className="block hud-micro text-muted mb-1.5 font-bold">
@@ -128,20 +185,13 @@ export default function LoginPage() {
               {loading ? '[ AUTHENTICATING... ]' : '[ AUTHORIZE SESSION ]'}
             </button>
           </form>
-
-          {/* Dev Quick Login Helper */}
-          <div className="mt-6 pt-5 border-t border-hairline">
-            <button
-              onClick={fillDevAccount}
-              disabled={loading}
-              className="w-full btn-brutalist py-2.5 text-[10px] text-muted hover:text-foreground"
-            >
-              [ DEV CONSOLE // AUTOLOGIN WITH MOCK ACCOUNT ]
-            </button>
-          </div>
+          )}
 
           {/* Switch to Register */}
           <div className="mt-5 pt-4 border-t border-hairline text-center hud-micro text-muted">
+            <Link href="/reset-password" className="block mb-3 text-foreground hover:text-vermilion font-bold transition-colors">
+              [ FORGOT PASSWORD ]
+            </Link>
             NO CREDENTIAL INITIATED?{' '}
             <Link href="/register" className="text-foreground hover:text-vermilion font-bold transition-colors">
               [ PROVISION ACCOUNT ]

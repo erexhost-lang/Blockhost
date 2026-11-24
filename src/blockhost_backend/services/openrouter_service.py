@@ -2,7 +2,7 @@
 
 Manages per-user OpenRouter API keys using OpenRouter's Management API (/api/v1/keys).
 Each user can have their own scoped OpenRouter API key with a hard spending limit (in USD)
-tied to their Blockhost credit balance (1 credit = $1.00 USD).
+tied to their Blockhost credit balance (100 credits = $1.00 USD).
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.schema import BlockcoinReason, BlockcoinTransaction, User
+from blockhost_backend.services.credit_ledger import append_credit_entry
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ class OpenRouterService:
         if not settings.openrouter_management_key:
             fallback_key = getattr(settings, "openrouter_api_key", "")
             if fallback_key:
-                limit_usd = max(1.0, round(float(user.blockcoin_balance or 0), 2))
+                limit_usd = round(float(user.blockcoin_balance or 0) / 100, 2)
                 return {
                     "api_key": fallback_key,
                     "key_hash": "dev-shared-key",
@@ -115,8 +116,8 @@ class OpenRouterService:
                 "error": "OpenRouter management key is not configured on this server.",
             }
 
-        # 3. Compute initial limit in USD (1 credit = $1.00)
-        initial_limit_usd = max(0.0, round(float(user.blockcoin_balance or 0), 2))
+        # 3. Compute initial limit in USD (100 credits = $1.00).
+        initial_limit_usd = max(0.0, round(float(user.blockcoin_balance or 0) / 100, 2))
         if initial_limit_usd <= 0:
             return {
                 "api_key": None,
@@ -248,7 +249,7 @@ class OpenRouterService:
 
         raw_synced = getattr(user, "openrouter_synced_usage_usd", None)
         synced_usd = float(raw_synced) if isinstance(raw_synced, (int, float)) else 0.0
-        new_limit = round(synced_usd + max(0.0, float(user.blockcoin_balance or 0)), 2)
+        new_limit = round(synced_usd + max(0.0, float(user.blockcoin_balance or 0) / 100), 2)
         headers = {
             "Authorization": f"Bearer {mgmt_key}",
             "Content-Type": "application/json",
@@ -317,13 +318,25 @@ class OpenRouterService:
         limit_remaining = data.get("limit_remaining")
         usage = float(data.get("usage", 0.0) or 0.0)
 
+        db.execute(select(User).where(User.id == user.id).with_for_update())
+        db.refresh(user)
         raw_prev = getattr(user, "openrouter_synced_usage_usd", None)
         prev_synced = float(raw_prev) if isinstance(raw_prev, (int, float)) else 0.0
         delta_usd = max(0.0, usage - prev_synced)
 
         if delta_usd > 0:
-            charged_credits = math.ceil(delta_usd)  # 1 credit = $1.00 USD
-            user.blockcoin_balance = max(0, (user.blockcoin_balance or 0) - charged_credits)
+            charged_credits = math.ceil(delta_usd * 100)  # 100 credits = $1.00 USD
+            charged_credits = min(charged_credits, max(0, user.blockcoin_balance or 0))
+            if charged_credits:
+                append_credit_entry(
+                    db,
+                    user=user,
+                    amount_credits=-charged_credits,
+                    entry_type="charge",
+                    product="openrouter",
+                    idempotency_key=f"openrouter:{user.id}:{usage:.4f}",
+                    metadata={"delta_usd": round(delta_usd, 4), "usage_usd": usage},
+                )
             user.openrouter_synced_usage_usd = usage
             db.add(
                 BlockcoinTransaction(

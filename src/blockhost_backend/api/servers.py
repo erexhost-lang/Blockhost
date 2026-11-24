@@ -866,7 +866,7 @@ def create_server(
             status_code=503, detail=f"Failed to setup server config: {e}"
         )
 
-    # Free Trial Logic: grant a 7-day cardless trial if there's a free plan (Reseller edition only)
+    # Grant a 7-day cardless trial when a free customer plan is configured.
     from blockhost_backend.database.schema import BillingPlan, BillingSubscription, BillingSubscriptionStatus
     from datetime import timedelta
     from blockhost_backend.database.schema import utcnow

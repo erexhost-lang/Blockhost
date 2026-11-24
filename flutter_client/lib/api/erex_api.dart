@@ -975,6 +975,16 @@ class ErexApi {
     return CustomDomain.fromJson(body as Map<String, dynamic>);
   }
 
+  Future<Map<String, dynamic>> getDomainDiagnostics(String domainId) async {
+    final res = await http.get(
+      _u('/api/domains/$domainId/diagnostics'),
+      headers: _headers(json: false, auth: true),
+    );
+    final body = _decodeJson(res.body);
+    if (res.statusCode != 200) throw ApiException(_err(body, res.statusCode));
+    return body as Map<String, dynamic>;
+  }
+
   Future<void> removeCustomDomain(String domainId) async {
     final res = await http.delete(
       _u('/api/domains/$domainId'),

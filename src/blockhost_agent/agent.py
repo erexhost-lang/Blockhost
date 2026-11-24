@@ -1952,6 +1952,7 @@ def agent_delete_mod(
 
 _build_status: dict[str, str] = {}
 _build_results: dict[str, dict[str, str]] = {}
+_build_progress: dict[str, str] = {}
 
 class BuildGithubPayload(BaseModel):
     repo_url: str
@@ -1967,6 +1968,7 @@ class BuildGithubPayload(BaseModel):
 def _run_github_build(deployment_id: str, payload: BuildGithubPayload) -> None:
     try:
         _build_status[deployment_id] = "building"
+        _build_progress[deployment_id] = "Cloning repository from GitHub"
         _build_results.pop(deployment_id, None)
         image_tag = docker_runtime.build_from_github(
             payload.repo_url,
@@ -1979,13 +1981,16 @@ def _run_github_build(deployment_id: str, payload: BuildGithubPayload) -> None:
             start_command=payload.start_command,
             output_directory=payload.output_directory,
             runtime_version=payload.runtime_version,
+            progress_callback=lambda phase: _build_progress.__setitem__(deployment_id, phase),
         )
         _build_results[deployment_id] = {"image_tag": image_tag}
         _build_status[deployment_id] = "success"
+        _build_progress[deployment_id] = "Build complete"
     except Exception as exc:
         logger.error("GitHub build failed for %s: %s", deployment_id, exc)
         _build_results[deployment_id] = {"error": str(exc)}
         _build_status[deployment_id] = "error"
+        _build_progress[deployment_id] = "Build failed"
 
 @app.post("/agent/deployments/{deployment_id}/build-github")
 def build_github(
@@ -2007,7 +2012,11 @@ def get_build_status(
     """Return the current GitHub build status."""
     _validate_server_id(deployment_id)
     status = _build_status.get(deployment_id, "unknown")
-    return {"status": status, **_build_results.get(deployment_id, {})}
+    return {
+        "status": status,
+        "phase": _build_progress.get(deployment_id),
+        **_build_results.get(deployment_id, {}),
+    }
 
 
 class BuildUploadPayload(BaseModel):
@@ -2467,6 +2476,15 @@ def stop_database(db_id: str, _token: str = Depends(verify_token)) -> Any:
     docker_runtime.stop_deployment(db_id)
     return {"status": "ok"}
 
+@app.post("/agent/databases/{db_id}/restart")
+def restart_database(db_id: str, _token: str = Depends(verify_token)) -> Any:
+    _validate_server_id(db_id)
+    try:
+        result = docker_runtime.restart_deployment(db_id)
+        return {"status": "running", **result}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
 @app.delete("/agent/databases/{db_id}/delete")
 def delete_database(db_id: str, _token: str = Depends(verify_token)) -> Any:
     _validate_server_id(db_id)
@@ -2576,7 +2594,7 @@ def agent_create_node_archive(payload: CreateArchivePayload, _token: str = Depen
     try:
         from blockhost_agent.evacuator import create_node_archive
     except ImportError:
-        raise HTTPException(status_code=501, detail="Node evacuation is only available in Reseller edition.")
+        raise HTTPException(status_code=501, detail="Node evacuation is unavailable on this platform plan.")
     try:
         return create_node_archive(
             user_id=payload.user_id,
@@ -2597,7 +2615,7 @@ def agent_restore_node_archive(payload: RestoreArchivePayload, _token: str = Dep
     try:
         from blockhost_agent.evacuator import restore_node_archive
     except ImportError:
-        raise HTTPException(status_code=501, detail="Node evacuation is only available in Reseller edition.")
+        raise HTTPException(status_code=501, detail="Node evacuation is unavailable on this platform plan.")
     try:
         return restore_node_archive(
             user_id=payload.user_id,

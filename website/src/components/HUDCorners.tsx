@@ -54,8 +54,7 @@ export default function HUDCorners() {
         <div className="pointer-events-auto text-right">
           <div className="hud-micro flex items-center justify-end gap-2 text-foreground font-semibold">
             <span className="pulse-vermilion inline-block w-2 h-2 bg-vermilion" />
-            <span>SYS.STATE: 200 OK</span>
-            <span className="text-muted">// 14MS EDGE</span>
+            <span>HOSTED DEVELOPER PLATFORM</span>
           </div>
 
           <div className="hud-micro text-muted text-[10px] mt-1.5 tracking-[0.12em] flex items-center justify-end gap-2.5 sm:gap-4 flex-wrap">
@@ -111,10 +110,10 @@ export default function HUDCorners() {
         {/* Bottom-Left */}
         <div className="pointer-events-auto">
           <div className="hud-micro text-muted text-[9px] tracking-[0.14em]">
-            LOC: 37.7749° N, 122.4194° W // CLUSTER SFO-01
+            BLOCKHOST CLOUD // VPS // STUDIO // TIAGA
           </div>
           <div className="hud-micro text-foreground text-[10px] tracking-[0.12em] font-medium mt-0.5">
-            KERNEL: GVISOR MICROVM // BARE-METAL AMD EPYC
+            OPERATED BY BLOCKHOST
           </div>
         </div>
 

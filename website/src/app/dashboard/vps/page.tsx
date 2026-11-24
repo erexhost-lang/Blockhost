@@ -1,0 +1,9 @@
+import Link from 'next/link';
+import { ArrowLeft, Server } from 'lucide-react';
+
+export default function VpsManagementPage() {
+  return <main className="min-h-screen bg-[#060606] text-[#F3F3EF] font-mono">
+    <header className="border-b border-hairline px-5 sm:px-10 py-4 flex flex-wrap items-center justify-between gap-4"><Link href="/dashboard" className="inline-flex items-center gap-2 hud-micro hover:text-vermilion"><ArrowLeft size={15}/> OVERVIEW</Link><nav className="flex gap-4 hud-micro text-muted"><Link href="/dashboard/apps">APPS</Link><Link href="/dashboard/databases">DATABASES</Link><Link className="text-foreground" href="/dashboard/vps">VPS</Link><Link href="/dashboard/plans">PLANS</Link></nav></header>
+    <section className="max-w-4xl mx-auto px-5 py-12 sm:py-16"><p className="hud-micro text-vermilion">// VIRTUAL PRIVATE SERVERS</p><h1 className="font-display text-3xl font-bold mt-2">VPS management</h1><div className="mt-8 border-y border-hairline py-8"><Server size={26} className="text-muted"/><h2 className="font-display text-xl font-bold mt-5">VPS ordering is not enabled</h2><p className="mt-3 max-w-2xl text-sm text-muted normal-case leading-6">There is no customer-facing VPS order, billing, instance list, power control, console, firewall, or recovery API available yet. Existing node administration is an operator workflow, so this page intentionally does not present it as customer VPS management.</p><Link href="/dashboard/plans" className="inline-flex mt-6 btn-brutalist px-4 py-2.5 text-xs">VIEW PRODUCT PLANS</Link></div><p className="mt-5 text-xs text-muted normal-case">Before enabling this area, BlockHost needs a complete order-to-provision lifecycle, recurring billing enforcement, suspend/resume/terminate policy, backups, monitoring, and support operations.</p></section>
+  </main>;
+}

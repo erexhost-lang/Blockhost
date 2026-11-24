@@ -6,7 +6,12 @@ import os
 import re
 import tempfile
 import uuid
+import asyncio
+import stat
+import tarfile
+import zipfile
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from typing import List, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query, WebSocket, WebSocketDisconnect, Request, File, UploadFile
@@ -31,7 +36,7 @@ except ImportError:
     from blockhost_backend.services.plan_limits import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.provisioning import provision_resource
-from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
+from blockhost_backend.services.agent_client import agent_headers, agent_post
 from blockhost_backend.services.node_auth import agent_bearer
 from blockhost_backend.services.agent_client import agent_ws_url as agent_ws_url_for
 from blockhost_backend.services.agent_client import dispatch_task
@@ -39,6 +44,44 @@ from blockhost_backend.services.agent_client import dispatch_task
 logger = logging.getLogger(__name__)
 
 MAX_SOURCE_UPLOAD_SIZE = 100 * 1024 * 1024  # matches the agent-side bundle limit
+MAX_SOURCE_UNPACKED_SIZE = 500 * 1024 * 1024
+MAX_SOURCE_FILES = 10000
+
+
+def _convert_source_zip_to_tar(zip_path: str, tar_path: str) -> None:
+    """Convert a bounded, regular-file-only source ZIP to the agent tar format."""
+    with zipfile.ZipFile(zip_path) as archive:
+        entries = archive.infolist()
+        if len(entries) > MAX_SOURCE_FILES:
+            raise ValueError(f"Source archive contains too many entries (max {MAX_SOURCE_FILES})")
+        total_size = sum(entry.file_size for entry in entries)
+        if total_size > MAX_SOURCE_UNPACKED_SIZE:
+            raise ValueError("Uncompressed source archive exceeds the 500MB limit")
+        for entry in entries:
+            path = PurePosixPath(entry.filename)
+            mode = entry.external_attr >> 16
+            file_type = stat.S_IFMT(mode)
+            if path.is_absolute() or ".." in path.parts or "\\" in entry.filename:
+                raise ValueError("Source archive contains an unsafe path")
+            if stat.S_ISLNK(mode) or (file_type and file_type not in (stat.S_IFREG, stat.S_IFDIR)):
+                raise ValueError("Source archive may contain regular files and directories only")
+
+        with tarfile.open(tar_path, "w:gz") as output:
+            for entry in entries:
+                name = PurePosixPath(entry.filename).as_posix().rstrip("/")
+                if not name:
+                    continue
+                info = tarfile.TarInfo(name + ("/" if entry.is_dir() else ""))
+                info.mtime = entry.date_time[0] if entry.date_time else 0
+                if entry.is_dir():
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    output.addfile(info)
+                else:
+                    info.size = entry.file_size
+                    info.mode = 0o644
+                    with archive.open(entry) as source:
+                        output.addfile(info, source)
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
 legacy_router = APIRouter(prefix="/api/deployments", tags=["deployments"])
@@ -79,6 +122,18 @@ class CreateDeploymentRequest(BaseModel):
             raise ValueError("docker_image is required for Docker image deployments")
         return self
 
+
+class DeploymentSettingsUpdate(BaseModel):
+    build_command: str | None = Field(None, max_length=255)
+    start_command: str | None = Field(None, max_length=255)
+    install_command: str | None = Field(None, max_length=255)
+    output_directory: str | None = Field(None, max_length=255)
+    runtime_version: str | None = Field(None, max_length=64)
+    health_check_path: str | None = Field(None, max_length=255)
+    github_branch: str | None = Field(None, max_length=128)
+    internal_port: int | None = Field(None, ge=1, le=65535)
+    startup_timeout_seconds: int | None = Field(None, ge=10, le=900)
+
 class DeploymentOut(BaseModel):
     model_config = {"from_attributes": True}
 
@@ -98,6 +153,7 @@ class DeploymentOut(BaseModel):
     cpu_limit: float
     storage_limit_mb: int = 5120
     state: str
+    build_progress: str | None = None
     health_status: str = "unknown"
     restart_count: int = 0
     last_healthy_at: datetime | None = None
@@ -240,6 +296,18 @@ def list_deployments(user: User = Depends(get_current_user), db: Session = Depen
     deployments = db.execute(
         select(AppDeployment).where(AppDeployment.owner_id == user.id)
     ).scalars().all()
+    if deployments:
+        revisions = db.execute(
+            select(DeploymentRevision)
+            .where(DeploymentRevision.deployment_id.in_([dep.id for dep in deployments]))
+            .order_by(DeploymentRevision.created_at.desc())
+        ).scalars().all()
+        latest = {}
+        for revision in revisions:
+            latest.setdefault(revision.deployment_id, revision)
+        for deployment in deployments:
+            revision = latest.get(deployment.id)
+            deployment.build_progress = revision.build_logs if revision else None
     return deployments
 
 
@@ -355,7 +423,7 @@ def resolve_deployment_target(
                 .join(Project, DatabaseInstance.project_id == Project.id)
                 .where(
                     Project.owner_id == user_id,
-                    DatabaseInstance.engine.in_([DatabaseEngine.postgresql, "postgresql", "postgres", "POSTGRES"]),
+                    DatabaseInstance.engine == DatabaseEngine.postgresql,
                 )
             ).scalar() or 0
             if pg_count >= 1:
@@ -407,9 +475,20 @@ def resolve_deployment_target(
 
     if not best_node:
         if candidate_nodes:
-            best_node = candidate_nodes[0]
-        else:
-            raise HTTPException(status_code=503, detail="No capacity available in shared pool")
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "All online shared workers are at their safe RAM limit. "
+                    "Try a smaller instance or ask an administrator to add capacity."
+                ),
+            )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No online shared worker is configured. An administrator must "
+                "register and start a shared BlockHost node agent before apps can deploy."
+            ),
+        )
 
     best_node._auto_sleep = enable_auto_sleep
     return best_node
@@ -554,7 +633,14 @@ def get_deployment(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return _get_deployment(db, deployment_id, user)
+    deployment = _get_deployment(db, deployment_id, user)
+    revision = db.execute(
+        select(DeploymentRevision)
+        .where(DeploymentRevision.deployment_id == deployment.id)
+        .order_by(DeploymentRevision.created_at.desc())
+    ).scalars().first()
+    deployment.build_progress = revision.build_logs if revision else None
+    return deployment
 
 
 @router.post("/{deployment_id}/source")
@@ -565,23 +651,27 @@ async def upload_deployment_source(
     db: Session = Depends(get_db),
     _: None = Depends(upload_rate_limit()),
 ):
-    """Receive a .tar.gz source bundle for upload-style deployments.
+    """Receive a bounded .zip or .tar.gz source bundle for upload deployments.
 
     Clients (Trivia studio, CI) bundle the workspace and post it here before
     calling POST /{id}/deploy; provisioning then forwards the bundle to the
     node agent, which extracts it and builds the image.
     """
     dep = _get_deployment(db, deployment_id, user)
+    if dep.source_type != SourceType.upload:
+        raise HTTPException(status_code=409, detail="Source archives can only be uploaded to upload-source deployments")
     filename = file.filename or ""
-    if not filename.endswith((".tar.gz", ".tgz")):
-        raise HTTPException(status_code=415, detail="Only .tar.gz source bundles are accepted")
+    lower_filename = filename.lower()
+    is_zip = lower_filename.endswith(".zip")
+    if not (is_zip or lower_filename.endswith((".tar.gz", ".tgz"))):
+        raise HTTPException(status_code=415, detail="Upload a .zip, .tar.gz, or .tgz source archive")
 
     uploads_dir = resolve_data_path(get_settings().source_uploads_dir)
     uploads_dir.mkdir(parents=True, exist_ok=True)
 
     final_path = uploads_dir / f"{dep.id}.tar.gz"
     total_size = 0
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f"source-{dep.id}-", suffix=".tar.gz", dir=str(uploads_dir))
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f"source-{dep.id}-", suffix=".zip" if is_zip else ".tar.gz", dir=str(uploads_dir))
     os.close(tmp_fd)
     try:
         with open(tmp_name, "wb") as buffer:
@@ -593,12 +683,31 @@ async def upload_deployment_source(
                         detail=f"Source bundle too large (max {MAX_SOURCE_UPLOAD_SIZE // 1024 // 1024}MB)",
                     )
                 buffer.write(chunk)
-        os.replace(tmp_name, final_path)
+        if is_zip:
+            converted_path = f"{tmp_name}.tar.gz"
+            try:
+                await asyncio.to_thread(_convert_source_zip_to_tar, tmp_name, converted_path)
+            except (zipfile.BadZipFile, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid source archive: {exc}") from exc
+            os.replace(converted_path, final_path)
+            os.unlink(tmp_name)
+        else:
+            os.replace(tmp_name, final_path)
     except HTTPException:
         os.unlink(tmp_name)
+        if is_zip:
+            try:
+                os.unlink(f"{tmp_name}.tar.gz")
+            except OSError:
+                pass
         raise
     except Exception as exc:
         os.unlink(tmp_name)
+        if is_zip:
+            try:
+                os.unlink(f"{tmp_name}.tar.gz")
+            except OSError:
+                pass
         raise HTTPException(status_code=500, detail=f"Failed to store source bundle: {exc}")
 
     # Provisioning keys off this tag to send the bundle to the agent for build.
@@ -646,6 +755,23 @@ def update_deployment(
         val = getattr(payload, field, None)
         if val is not None:
             setattr(dep, field, val)
+    db.commit()
+    db.refresh(dep)
+    return dep
+
+
+@router.patch("/{deployment_id}/settings", response_model=DeploymentOut)
+def update_deployment_settings(
+    deployment_id: uuid.UUID,
+    payload: DeploymentSettingsUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    dep = _get_deployment(db, deployment_id, user)
+    if dep.state == DeploymentState.building:
+        raise HTTPException(status_code=409, detail="Wait for the current deployment to finish before changing settings")
+    for field in payload.model_fields_set:
+        setattr(dep, field, getattr(payload, field))
     db.commit()
     db.refresh(dep)
     return dep
@@ -812,23 +938,26 @@ def delete_deployment(
 ):
     dep = _get_deployment(db, deployment_id, user)
     settings = get_settings()
+
+    if dep.node_id is None and dep.state in (DeploymentState.running, DeploymentState.building):
+        raise HTTPException(status_code=409, detail="The active deployment has no assigned node; its container cannot be safely removed")
     
-    # 1. Stop the container on the agent
+    # 1. Stop and remove the container on the agent before deleting its record.
     if dep.node_id:
         node = db.get(Node, dep.node_id)
-        if node and node.ip_address:
-            try:
-                agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
-                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
-            except Exception as e:
-                logger.warning("Failed to stop container for deployment %s during delete: %s", dep.id, e)
-            
-            # Clean up the volume on the agent
-            try:
-                vol_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/delete-volume"
-                httpx.post(vol_url, headers=agent_headers(node), timeout=10.0)
-            except Exception as e:
-                logger.warning("Failed to delete volume for deployment %s: %s", dep.id, e)
+        if not node or not node.ip_address:
+            raise HTTPException(status_code=502, detail="Deployment node is unavailable; the app was not deleted")
+        try:
+            response = agent_post(node, f"/agent/deployments/{dep.id}/stop", timeout=40.0)
+            response.raise_for_status()
+            volume_response = agent_post(node, f"/agent/deployments/{dep.id}/delete-volume", timeout=30.0)
+            volume_response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            logger.exception("Agent rejected deletion for deployment %s", dep.id)
+            raise HTTPException(status_code=502, detail="The node could not confirm app cleanup; the app record was kept") from exc
+        except httpx.RequestError as exc:
+            logger.exception("Agent unreachable while deleting deployment %s", dep.id)
+            raise HTTPException(status_code=502, detail="Could not reach the deployment node; the app record was kept") from exc
 
     # 2. Unregister default domain and all custom domains from Caddy
     from blockhost_backend.services.ingress import IngressService, ingress_service

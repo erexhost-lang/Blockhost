@@ -21,6 +21,13 @@ def upgrade():
     bind = op.get_bind()
     is_postgres = bind.dialect.name == "postgresql"
 
+    def add_missing_columns(table: str, columns: list[sa.Column]) -> None:
+        present = {column["name"] for column in sa.inspect(bind).get_columns(table)}
+        for column in columns:
+            if column.name not in present:
+                op.add_column(table, column)
+                present.add(column.name)
+
     # 1. Enums (PostgreSQL-specific)
     if is_postgres:
         # Extend nodestate enum with 'reclaimable'
@@ -63,64 +70,73 @@ def upgrade():
         serverflavor_type = sa.String(length=32)
 
     # 2. Table: runtime_binaries (Core)
-    op.create_table(
-        "runtime_binaries",
-        sa.Column("id", sa.Uuid(), primary_key=True),
-        sa.Column("game", sa.String(length=64), nullable=False, server_default="minecraft"),
-        sa.Column("edition", sa.String(length=64), nullable=False),
-        sa.Column("flavor", serverflavor_type, nullable=False),
-        sa.Column("version", sa.String(length=64), nullable=False),
-        sa.Column("executable_path", sa.String(length=512), nullable=False),
-        sa.Column("checksum_sha256", sa.String(length=64), nullable=True),
-        sa.Column("installed", sa.Boolean(), nullable=False, server_default=sa.text("false" if is_postgres else "0")),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("flavor", "version", name="uq_runtime_binaries_flavor_version"),
-    )
+    if not sa.inspect(bind).has_table("runtime_binaries"):
+        op.create_table(
+            "runtime_binaries",
+            sa.Column("id", sa.Uuid(), primary_key=True),
+            sa.Column("game", sa.String(length=64), nullable=False, server_default="minecraft"),
+            sa.Column("edition", sa.String(length=64), nullable=False),
+            sa.Column("flavor", serverflavor_type, nullable=False),
+            sa.Column("version", sa.String(length=64), nullable=False),
+            sa.Column("executable_path", sa.String(length=512), nullable=False),
+            sa.Column("checksum_sha256", sa.String(length=64), nullable=True),
+            sa.Column("installed", sa.Boolean(), nullable=False, server_default=sa.text("false" if is_postgres else "0")),
+            sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            sa.UniqueConstraint("flavor", "version", name="uq_runtime_binaries_flavor_version"),
+        )
 
     # 3. Table: user_archives (Reseller)
-    op.create_table(
-        "user_archives",
-        sa.Column("id", sa.Uuid(), primary_key=True),
-        sa.Column("user_id", sa.Uuid(), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
-        sa.Column("archive_name", sa.String(length=255), nullable=False),
-        sa.Column("storage_path", sa.String(length=512), nullable=False),
-        sa.Column("checksum_sha256", sa.String(length=64), nullable=False),
-        sa.Column("size_bytes", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
-        sa.Column("node_id", sa.Uuid(), sa.ForeignKey("nodes.id"), nullable=True),
-        sa.Column("manifest_data", sa.JSON(), nullable=True),
-        sa.Column("status", sa.String(length=32), nullable=False, server_default="completed"),
-        sa.Column("encryption_key", sa.String(length=255), nullable=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-    )
+    if not sa.inspect(bind).has_table("user_archives"):
+        op.create_table(
+            "user_archives",
+            sa.Column("id", sa.Uuid(), primary_key=True),
+            sa.Column("user_id", sa.Uuid(), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+            sa.Column("archive_name", sa.String(length=255), nullable=False),
+            sa.Column("storage_path", sa.String(length=512), nullable=False),
+            sa.Column("checksum_sha256", sa.String(length=64), nullable=False),
+            sa.Column("size_bytes", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
+            sa.Column("node_id", sa.Uuid(), sa.ForeignKey("nodes.id"), nullable=True),
+            sa.Column("manifest_data", sa.JSON(), nullable=True),
+            sa.Column("status", sa.String(length=32), nullable=False, server_default="completed"),
+            sa.Column("encryption_key", sa.String(length=255), nullable=True),
+            sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        )
 
     # 4. Columns: app_deployments
-    with op.batch_alter_table("app_deployments") as batch:
-        batch.add_column(sa.Column("auto_sleep", sa.Boolean(), nullable=False, server_default=sa.text("false" if is_postgres else "0")))
+    add_missing_columns("app_deployments", [
+        sa.Column("auto_sleep", sa.Boolean(), nullable=False, server_default=sa.text("false" if is_postgres else "0")),
+    ])
 
     # 5. Columns: nodes
-    with op.batch_alter_table("nodes") as batch:
-        batch.add_column(sa.Column("node_type", nodetype_type, nullable=False, server_default=sa.text("'SHARED_POOL'")))
-        batch.add_column(sa.Column("owner_user_id", sa.Uuid(), nullable=True))
-        batch.add_column(sa.Column("registration_token_hash", sa.String(length=64), nullable=True))
-        batch.add_column(sa.Column("allocated_ram_mb", sa.Integer(), nullable=False, server_default=sa.text("0")))
-        batch.add_column(sa.Column("public_ipv4", sa.String(length=64), nullable=True))
-        batch.add_column(sa.Column("ssh_port", sa.Integer(), nullable=False, server_default=sa.text("22")))
-        if is_postgres:
-            batch.create_foreign_key("nodes_owner_user_id_fkey", "users", ["owner_user_id"], ["id"])
+    add_missing_columns("nodes", [
+        sa.Column("node_type", nodetype_type, nullable=False, server_default=sa.text("'SHARED_POOL'")),
+        sa.Column("owner_user_id", sa.Uuid(), nullable=True),
+        sa.Column("registration_token_hash", sa.String(length=64), nullable=True),
+        sa.Column("allocated_ram_mb", sa.Integer(), nullable=False, server_default=sa.text("0")),
+        sa.Column("public_ipv4", sa.String(length=64), nullable=True),
+        sa.Column("ssh_port", sa.Integer(), nullable=False, server_default=sa.text("22")),
+    ])
+    if is_postgres and not any(
+        fk.get("constrained_columns") == ["owner_user_id"]
+        for fk in sa.inspect(bind).get_foreign_keys("nodes")
+    ):
+        op.create_foreign_key("nodes_owner_user_id_fkey", "nodes", "users", ["owner_user_id"], ["id"])
 
     # 6. Columns: subscriptions
-    with op.batch_alter_table("subscriptions") as batch:
-        batch.add_column(sa.Column("plan_tier", sa.String(length=32), nullable=True))
+    add_missing_columns("subscriptions", [
+        sa.Column("plan_tier", sa.String(length=32), nullable=True),
+    ])
 
     # 7. Columns: users
-    with op.batch_alter_table("users") as batch:
-        batch.add_column(sa.Column("ai_credits_balance", sa.Integer(), nullable=False, server_default=sa.text("0")))
-        batch.add_column(sa.Column("plan_tier", plantier_type, nullable=False, server_default=sa.text("'SANDBOX'")))
-        batch.add_column(sa.Column("openrouter_key_hash", sa.String(length=128), nullable=True))
-        batch.add_column(sa.Column("openrouter_api_key_encrypted", sa.Text(), nullable=True))
-        batch.add_column(sa.Column("openrouter_limit_usd", sa.Float(), nullable=False, server_default=sa.text("0.0")))
-        batch.add_column(sa.Column("openrouter_synced_usage_usd", sa.Float(), nullable=False, server_default=sa.text("0.0")))
+    add_missing_columns("users", [
+        sa.Column("ai_credits_balance", sa.Integer(), nullable=False, server_default=sa.text("0")),
+        sa.Column("plan_tier", plantier_type, nullable=False, server_default=sa.text("'SANDBOX'")),
+        sa.Column("openrouter_key_hash", sa.String(length=128), nullable=True),
+        sa.Column("openrouter_api_key_encrypted", sa.Text(), nullable=True),
+        sa.Column("openrouter_limit_usd", sa.Float(), nullable=False, server_default=sa.text("0.0")),
+        sa.Column("openrouter_synced_usage_usd", sa.Float(), nullable=False, server_default=sa.text("0.0")),
+    ])
 
 
 def downgrade():

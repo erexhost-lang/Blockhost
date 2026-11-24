@@ -8,17 +8,16 @@ import { sounds } from '@/lib/audio';
 const TIERS = [
   {
     name: 'Hobby',
-    priceMonthly: 5,
-    priceAnnual: 4,
+    priceMonthly: 0,
+    priceAnnual: 0,
     period: '/month',
-    tagline: 'Ideal for side projects, Discord bots, and personal portfolio sites.',
+    tagline: 'For trying BlockHost with a small web app.',
     features: [
-      '512 MB High-Speed RAM',
-      '1 GB NVMe persistent storage',
-      'Auto-sleep enabled (0W idle)',
-      '1 custom domain with auto-TLS',
-      'Sub-40ms instant wakeup',
-      'Community Discord support',
+      'Up to 3 apps',
+      'Up to 1 managed database',
+      '1 GB RAM per app',
+      '5 GB storage per app',
+      '150 compute GB-hours and 50 GB bandwidth per month',
     ],
     cta: 'Start Deploying',
     featured: false,
@@ -26,37 +25,19 @@ const TIERS = [
   {
     name: 'Pro',
     priceMonthly: 20,
-    priceAnnual: 16,
+    priceAnnual: 20,
     period: '/month',
-    tagline: 'Designed for production SaaS applications and AI microservices.',
+    tagline: 'For developers who need higher app and usage limits.',
     features: [
-      '4 GB Dedicated RAM',
-      '10 GB NVMe persistent storage',
-      'Unlimited custom domains & auto-TLS',
-      '20 monthly compute credits ($20 USD value)',
-      'Persistent WebSockets & Celery',
-      'Priority builds & global edge routing',
-      'Automated daily database backups',
+      'Up to 25 apps and 10 managed databases',
+      '4 GB RAM and 20 GB storage per app',
+      'Custom domains with automated TLS',
+      '2,000 compute GB-hours and 1,000 GB bandwidth per month',
+      '$20 monthly usage credit; usage overages may apply',
+      'Spend management and usage alerts',
     ],
     cta: 'Go Pro',
     featured: true,
-  },
-  {
-    name: 'Enterprise',
-    priceMonthly: 149,
-    priceAnnual: 119,
-    period: '/month',
-    tagline: 'For engineering teams requiring dedicated nodes and SOC2 compliance.',
-    features: [
-      'Dedicated gVisor hypervisor nodes',
-      '32 GB+ Scalable RAM',
-      'Custom SLA guarantees (99.99%)',
-      'Centralized team credit billing',
-      'VPC peering & private egress IP',
-      'Dedicated Slack support channel',
-    ],
-    cta: 'Contact Architecture Team',
-    featured: false,
   },
 ];
 
@@ -83,7 +64,7 @@ export default function PricingSection() {
             Pricing that scales with you.
           </h2>
           <p className="mt-4 text-base text-zinc-400">
-            No surprise bandwidth bills. No hidden egress charges. Flat, predictable pricing.
+            Usage allowances and overage terms are shown before you subscribe.
           </p>
 
           {/* Billing Interval Switcher */}
@@ -187,7 +168,7 @@ export default function PricingSection() {
         <div className="mt-14 text-center">
           <p className="inline-flex items-center gap-2 text-xs sm:text-sm font-mono text-zinc-500">
             <Coins className="h-4 w-4 text-emerald-400" />
-            Credits are unified at a 1:1 rate (1 credit = $1.00 USD) across Blockhost Cloud, Studio AI, and the CLI — one wallet, every service.
+            Wallet credits use a cents unit: 100 credits = USD $1.00. Subscription and usage terms are shown in your account.
           </p>
         </div>
       </div>

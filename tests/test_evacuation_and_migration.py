@@ -297,7 +297,7 @@ def test_billing_reactivate_resurrection_flow(mock_db):
 # 3. Zero-Headache Live Node Migrator Tests
 # ---------------------------------------------------------------------------
 
-def test_node_migrator_full_workflow(mock_db):
+def test_node_migrator_fails_closed_without_touching_workloads(mock_db):
     user = _make_user()
     source_node = _make_node(node_id=uuid.uuid4(), owner_id=user.id)
     target_node = _make_node(node_id=uuid.uuid4(), owner_id=None)
@@ -308,46 +308,17 @@ def test_node_migrator_full_workflow(mock_db):
     db_instance.node_id = source_node.id
     db_instance.state = DatabaseState.running
 
-    mock_db.get.side_effect = lambda model, obj_id: source_node if obj_id == source_node.id else target_node
-    mock_db.execute.return_value.scalars.return_value.all.side_effect = [
-        [app_instance],  # apps
-        [db_instance],   # databases
-    ]
-
-    ingress_mock = MagicMock()
-    ingress_mock.register_route = AsyncMock(return_value=True)
-
-    with (
-        patch("blockhost_backend.services.node_migrator.agent_post") as mock_agent_post,
-        patch("blockhost_backend.services.node_migrator.check_target_app_health", return_value=True),
-        patch("blockhost_agent.evacuator.create_node_archive") as mock_create_archive,
-        patch("blockhost_agent.evacuator.restore_node_archive") as mock_restore_archive,
-    ):
-        mock_agent_post.return_value.status_code = 200
-        mock_agent_post.return_value.json.return_value = {"status": "success"}
-        mock_create_archive.return_value = {"status": "success", "remote_path": "/archives/user/latest.tar.zst"}
-        mock_restore_archive.return_value = {"status": "success"}
-
-        result = migrate_user_between_nodes(
+    with pytest.raises(RuntimeError, match="Cross-node migration is temporarily unavailable"):
+        migrate_user_between_nodes(
             user_id=user.id,
             source_node_id=source_node.id,
             target_node_id=target_node.id,
             db=mock_db,
-            ingress_service=ingress_mock,
             verify_health=True,
         )
-
-        assert result["status"] == "completed"
-        assert result["apps_migrated"] == 1
-        assert result["dbs_migrated"] == 1
-        assert result["health_verified"] is True
-
-        # Verify app and DB were reassigned to target node
-        assert app_instance.node_id == target_node.id
-        assert db_instance.node_id == target_node.id
-
-        # Verify Caddy routing was switched
-        ingress_mock.register_route.assert_called()
+    assert app_instance.node_id == source_node.id
+    assert db_instance.node_id == source_node.id
+    mock_db.commit.assert_not_called()
 
 
 def test_api_migrate_user_endpoint(mock_db):

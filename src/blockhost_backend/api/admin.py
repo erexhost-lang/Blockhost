@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, func, desc, and_, or_
 from sqlalchemy.orm import Session, joinedload
 
-from blockhost_backend.api.deps import get_admin_user, admin_rate_limit
+from blockhost_backend.api.deps import get_admin_identity, get_admin_user, admin_rate_limit
 from blockhost_backend.core.security import create_access_token
 from blockhost_backend.database.db import get_db
 from blockhost_backend.services.audit import record_audit
@@ -18,7 +18,7 @@ from blockhost_backend.database.schema import (
     FailedJob,
     AuditLog,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from blockhost_backend.database.schema import utcnow
 try:
     from blockhost_backend.services.cloud.cloud_provider import get_cloud_provider
@@ -26,8 +26,55 @@ except ImportError:
     get_cloud_provider = None
 from blockhost_backend.services.node_auth import generate_agent_token, hash_agent_token
 from blockhost_backend.services.agent_client import agent_base_url, agent_headers, agent_verify_kwargs
+from blockhost_backend.services.credit_ledger import append_credit_entry
 
 router = APIRouter(dependencies=[Depends(admin_rate_limit())], prefix="/api/admin", tags=["admin"])
+
+
+class AdminTotpCode(BaseModel):
+    code: str = Field(pattern=r"^\d{6}$")
+
+
+@router.post("/mfa/setup")
+def setup_admin_mfa(
+    admin: User = Depends(get_admin_identity),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Start TOTP enrollment; the pending secret is not accepted for auth."""
+    if admin.admin_totp_enabled:
+        raise HTTPException(status_code=409, detail="Admin MFA is already enabled")
+    if not admin.admin_totp_pending_secret:
+        from blockhost_backend.services.totp import new_totp_secret
+
+        admin.admin_totp_pending_secret = new_totp_secret()
+        db.commit()
+    from urllib.parse import quote
+
+    secret = admin.admin_totp_pending_secret
+    issuer = quote("BlockHost", safe="")
+    label = quote(f"BlockHost:{admin.email}", safe="")
+    return {
+        "secret": secret,
+        "otpauth_uri": f"otpauth://totp/{label}?secret={secret}&issuer={issuer}&digits=6&period=30",
+        "enabled": False,
+    }
+
+
+@router.post("/mfa/verify")
+def verify_admin_mfa_enrollment(
+    payload: AdminTotpCode,
+    admin: User = Depends(get_admin_identity),
+    db: Session = Depends(get_db),
+) -> dict:
+    from blockhost_backend.services.totp import verify_totp
+
+    if not admin.admin_totp_pending_secret or not verify_totp(admin.admin_totp_pending_secret, payload.code):
+        raise HTTPException(status_code=400, detail="Invalid or expired authenticator code")
+    admin.admin_totp_secret = admin.admin_totp_pending_secret
+    admin.admin_totp_pending_secret = None
+    admin.admin_totp_enabled = True
+    db.commit()
+    return {"enabled": True}
 
 
 @router.get("/stats")
@@ -519,7 +566,7 @@ def admin_unban_user(
 @router.post("/users/{user_id}/grant-blockcoins")
 def admin_grant_blockcoins(
     user_id: str,
-    amount: float = Query(...),
+    amount: int = Query(..., ge=1),
     admin: User = Depends(get_admin_user),
     db: Session = Depends(get_db),
 ):
@@ -529,7 +576,14 @@ def admin_grant_blockcoins(
         raise HTTPException(status_code=404, detail="User not found")
 
     amount_int = int(amount)
-    user.blockcoin_balance += amount_int
+    append_credit_entry(
+        db,
+        user=user,
+        amount_credits=amount_int,
+        entry_type="grant",
+        product="admin_adjustment",
+        metadata={"granted_by": str(admin.id)},
+    )
 
     tx = BlockcoinTransaction(
         user_id=user.id,
@@ -661,7 +715,7 @@ def provision_node_from_pool(
 
     plain_token = generate_agent_token()
     if get_cloud_provider is None:
-        raise HTTPException(status_code=501, detail="Cloud provider scaling is only available in Reseller edition.")
+        raise HTTPException(status_code=501, detail="Cloud provider scaling is unavailable on this platform plan.")
     provider = get_cloud_provider(pool.provider_name)
     instance_id = provider.create_instance(
         region=pool.region,
@@ -713,9 +767,17 @@ def admin_migrate_resource(
     admin: User = Depends(get_admin_user),
     db: Session = Depends(get_db),
 ):
-    """Migrate a resource to a new node."""
-    # Placeholder for the actual migration logic which should trigger worker task
-    return {"status": "queued", "message": f"Migration of {resource_type} {resource_id} has been queued"}
+    """Reject migration requests until a durable, resource-aware migration job exists."""
+    supported_types = {"minecraft_server", "app_deployment", "database_instance"}
+    if resource_type not in supported_types:
+        raise HTTPException(status_code=422, detail=f"Unsupported resource type: {resource_type}")
+    raise HTTPException(
+        status_code=501,
+        detail=(
+            "Resource migration is not configured through this endpoint yet. "
+            "No migration was queued; use node evacuation only after its migration workflow is verified."
+        ),
+    )
 
 
 # --- Dead-letter queue management --------------------------------------------

@@ -4,28 +4,10 @@
 # ==============================================================================
 set -euo pipefail
 
-LICENSE_KEY=""
-
-# Parse command line options
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --license-key|-k)
-            LICENSE_KEY="$2"
-            shift 2
-            ;;
-        --license-key=*)
-            LICENSE_KEY="${1#*=}"
-            shift 1
-            ;;
-        *)
-            echo "Unknown argument: $1"
-            shift 1
-            ;;
-    esac
-done
+# No CLI arguments are currently required by the installer.
 
 echo "================================================================="
-echo " 🚀 BlockHost Pro — 1-Click Self-Hosted Setup"
+echo " 🚀 BlockHost Platform — Operator Setup"
 echo "================================================================="
 
 # Check docker & docker compose
@@ -38,26 +20,6 @@ fi
 if ! docker compose version &> /dev/null; then
     echo "❌ Error: Docker Compose (v2) is required."
     echo "Please install docker compose plugin and retry."
-    exit 1
-fi
-
-# Prompt for license key if not provided and not in .env
-if [ -z "$LICENSE_KEY" ]; then
-    if [ -f .env ] && grep -q "^BLOCKHOST_LICENSE_KEY=" .env; then
-        EXISTING_KEY=$(grep "^BLOCKHOST_LICENSE_KEY=" .env | cut -d '=' -f2- | tr -d ' "')
-        if [ -n "$EXISTING_KEY" ]; then
-            LICENSE_KEY="$EXISTING_KEY"
-            echo "Found existing license key in .env"
-        fi
-    fi
-fi
-
-if [ -z "$LICENSE_KEY" ]; then
-    read -rp "Enter your Lemon Squeezy License Key: " LICENSE_KEY
-fi
-
-if [ -z "$LICENSE_KEY" ]; then
-    echo "❌ Error: A valid Lemon Squeezy license key is required to start BlockHost Pro."
     exit 1
 fi
 
@@ -93,18 +55,9 @@ INTERNAL_API_TOKEN=${AGENT_SEC}
 ADMIN_EMAIL=admin@blockhost.io
 ADMIN_PASSWORD=${ADMIN_SEC}
 
-BLOCKHOST_LICENSE_KEY=${LICENSE_KEY}
 APP_ENV=production
 EOF
     chmod 600 .env
-else
-    # Update BLOCKHOST_LICENSE_KEY in existing .env
-    if grep -q "^BLOCKHOST_LICENSE_KEY=" .env; then
-        sed -i.bak "s|^BLOCKHOST_LICENSE_KEY=.*|BLOCKHOST_LICENSE_KEY=${LICENSE_KEY}|" .env
-        rm -f .env.bak
-    else
-        echo "BLOCKHOST_LICENSE_KEY=${LICENSE_KEY}" >> .env
-    fi
 fi
 
 echo "Building and launching containers via Docker Compose..."
@@ -117,25 +70,7 @@ docker compose "${COMPOSE_ARGS[@]}" up -d --build
 ADMIN_PRINT_EMAIL=$(grep "^ADMIN_EMAIL=" .env | cut -d '=' -f2- | tr -d ' \r\n"')
 ADMIN_PRINT_PASSWORD=$(grep "^ADMIN_PASSWORD=" .env | cut -d '=' -f2- | tr -d ' \r\n"')
 
-EDITION_LABEL="PRO"
-if [ -f src/blockhost_backend/edition.py ]; then
-    DET_ED=$(grep -E '^EDITION\s*=' src/blockhost_backend/edition.py | cut -d '=' -f2 | tr -d ' "\r\n' || true)
-    if [ -n "$DET_ED" ]; then
-        EDITION_LABEL="${DET_ED^^}"
-    fi
-elif [[ "$PWD" == *"personal"* ]]; then
-    EDITION_LABEL="PERSONAL"
-elif [[ "$PWD" == *"reseller"* ]]; then
-    EDITION_LABEL="RESELLER"
-fi
-
-if [ "$EDITION_LABEL" = "PERSONAL" ]; then
-    HEADER_LINE="║             BLOCKHOST PERSONAL SELF-HOSTED IS LIVE               ║"
-elif [ "$EDITION_LABEL" = "RESELLER" ]; then
-    HEADER_LINE="║             BLOCKHOST RESELLER SELF-HOSTED IS LIVE               ║"
-else
-    HEADER_LINE="║                BLOCKHOST PRO SELF-HOSTED IS LIVE                  ║"
-fi
+HEADER_LINE="║                  BLOCKHOST PLATFORM IS RUNNING                    ║"
 
 echo ""
 echo "╔═══════════════════════════════════════════════════════════════════╗"
@@ -152,6 +87,6 @@ echo "║                                                                   ║"
 echo "║  Connect with BlockHost CLI:                                      ║"
 echo "║    bh login http://localhost:8000                                 ║"
 echo "║                                                                   ║"
-echo "║  Commercial license verified via Lemon Squeezy.                   ║"
+echo "║  BlockHost operator stack is ready.                                ║"
 echo "╚═══════════════════════════════════════════════════════════════════╝"
 echo ""

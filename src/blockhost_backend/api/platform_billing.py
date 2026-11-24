@@ -80,6 +80,8 @@ def get_my_platform_subscription(
             "provider": sub.provider if sub else None,
             "provider_subscription_id": sub.provider_subscription_id if sub else None,
             "expires_at": sub.expires_at if sub else None,
+            "cancel_at_period_end": sub.cancel_at_period_end if sub else False,
+            "grace_period_ends_at": sub.grace_period_ends_at if sub else None,
         } if sub else None,
         "usage": usage_summary(db, user.id),
     }
@@ -197,12 +199,22 @@ def cancel_platform_subscription(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Cancel the platform subscription; the account falls back to Hobby immediately."""
+    """Schedule cancellation for renewal; retain paid entitlements through expiry."""
     sub = get_platform_subscription(db, user.id)
     if not sub:
         raise HTTPException(status_code=404, detail="No active platform subscription")
 
+    if sub.cancel_at_period_end:
+        return {
+            "cancelled": False,
+            "scheduled": True,
+            "effective_at": sub.expires_at.isoformat(),
+            "plan_remains_active_until": sub.expires_at.isoformat(),
+        }
+
     settings = get_settings()
+    if not sub.provider_subscription_id or not settings.paddle_api_key:
+        raise HTTPException(status_code=503, detail="Subscription provider is unavailable; no local cancellation was made")
     if sub.provider_subscription_id and settings.paddle_api_key:
         base_url = (
             "https://sandbox-api.paddle.com"
@@ -216,7 +228,7 @@ def cancel_platform_subscription(
                     "Authorization": f"Bearer {settings.paddle_api_key}",
                     "Content-Type": "application/json",
                 },
-                json={"effective_from": "immediately"},
+                json={"effective_from": "next_billing_period"},
                 timeout=10.0,
             )
             if resp.status_code >= 400:
@@ -226,19 +238,23 @@ def cancel_platform_subscription(
                     sub.provider_subscription_id,
                     resp.text,
                 )
+                raise HTTPException(status_code=502, detail="Paddle did not accept the cancellation request")
         except Exception as e:
+            if isinstance(e, HTTPException):
+                raise
             logger.warning(
                 "Failed to cancel Paddle subscription %s: %s",
                 sub.provider_subscription_id,
                 e,
             )
+            raise HTTPException(status_code=502, detail="Could not schedule cancellation with Paddle")
 
-    sub.status = BillingSubscriptionStatus.cancelled
+    sub.cancel_at_period_end = True
     db.commit()
-    plan = resolve_platform_plan(db, user.id)
     return {
-        "cancelled": True,
-        "now_on_plan": plan["id"],
-        "entitlements": plan["entitlements"],
+        "cancelled": False,
+        "scheduled": True,
+        "effective_at": sub.expires_at.isoformat(),
+        "plan_remains_active_until": sub.expires_at.isoformat(),
     }
 

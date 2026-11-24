@@ -86,11 +86,11 @@ def _creds(token: str) -> HTTPAuthorizationCredentials:
     return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
 
 
-@patch("blockhost_backend.api.deps.authenticate_pat")
+@patch("blockhost_backend.api.deps.authenticate_pat_with_scopes")
 def test_get_current_user_falls_back_to_pat(pat_mock):
     user = _user()
     db = MagicMock()
-    pat_mock.return_value = user
+    pat_mock.return_value = (user, {"*"})
 
     result = get_current_user(
         creds=_creds(PAT_PREFIX + "valid"), token=None, db=db
@@ -99,7 +99,7 @@ def test_get_current_user_falls_back_to_pat(pat_mock):
     pat_mock.assert_called_once()
 
 
-@patch("blockhost_backend.api.deps.authenticate_pat")
+@patch("blockhost_backend.api.deps.authenticate_pat_with_scopes")
 def test_get_current_user_rejects_bad_pat(pat_mock):
     pat_mock.return_value = None
     db = MagicMock()

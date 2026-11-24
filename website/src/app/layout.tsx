@@ -22,9 +22,9 @@ const jetbrains = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'BLOCKHOST — OFFICE FOR AUTONOMOUS INFRASTRUCTURE',
+  title: 'BlockHost — Hosted developer platform',
   description:
-    'Autonomous AI Cloud PaaS, Managed AI VPS, Studio & CLI. Zero-DevOps deployment, self-healing containers, and bare-metal velocity.',
+    'Deploy web apps with BlockHost Cloud, manage VPS, and use BlockHost Studio and Tiaga from one account.',
 };
 
 export default function RootLayout({

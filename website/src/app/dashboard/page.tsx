@@ -21,11 +21,13 @@ import {
   apiCheckoutPack,
   apiGetApps,
   apiCreateApp,
+  apiUploadAppSource,
   apiDeployApp,
   apiRestartApp,
   apiStopApp,
   apiDeleteApp,
   apiGetAppLogs,
+  AppLogType,
   apiGetDatabases,
   apiCreateDatabase,
   apiStartDatabase,
@@ -51,6 +53,7 @@ export default function DashboardPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [deletingAppId, setDeletingAppId] = useState<string | null>(null);
 
   // Active view tab: 'apps' | 'databases' | 'wallet' | 'limits'
   const [activeTab, setActiveTab] = useState<'apps' | 'databases' | 'wallet' | 'limits'>('apps');
@@ -62,11 +65,13 @@ export default function DashboardPage() {
   const [logsModalApp, setLogsModalApp] = useState<AppDeployment | null>(null);
   const [appLogs, setAppLogs] = useState<string[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [logsType, setLogsType] = useState<AppLogType>('build');
 
   // Create App Form State
   const [appName, setAppName] = useState('');
-  const [sourceType, setSourceType] = useState<'preset' | 'docker' | 'github'>('preset');
-  const [selectedPreset, setSelectedPreset] = useState('python-fastapi');
+  const [sourceType, setSourceType] = useState<'github' | 'upload' | 'docker'>('github');
+  const [deploymentKind, setDeploymentKind] = useState('dockerfile');
+  const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [customImage, setCustomImage] = useState('');
   const [githubUrl, setGithubUrl] = useState('');
   const [githubBranch, setGithubBranch] = useState('main');
@@ -85,28 +90,6 @@ export default function DashboardPage() {
 
   // Copy indicator state
   const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  // Presets mapping
-  const PRESETS: Record<string, { image: string; port: number; name: string; desc: string }> = {
-    'python-fastapi': {
-      name: 'Python FastAPI',
-      desc: 'Modern, high-performance async API template with uvicorn',
-      image: 'python:3.11-slim',
-      port: 8000,
-    },
-    'node-web': {
-      name: 'Node.js Microservice',
-      desc: 'Node.js 20 lightweight microservice with Alpine Linux',
-      image: 'node:20-alpine',
-      port: 3000,
-    },
-    'httpbin': {
-      name: 'HTTPBin Testing Enclave',
-      desc: 'HTTP request & response test sandbox',
-      image: 'kennethreitz/httpbin',
-      port: 80,
-    },
-  };
 
   const handleCopy = (text: string, id: string) => {
     navigator.clipboard.writeText(text);
@@ -153,6 +136,25 @@ export default function DashboardPage() {
     loadDashboardData();
   }, [router, loadDashboardData]);
 
+  const hasPendingDeployments = apps.some((app) => app.state === 'created' || app.state === 'building');
+  useEffect(() => {
+    if (!hasPendingDeployments) return;
+    let active = true;
+    const refreshDeployments = async () => {
+      try {
+        const latest = await apiGetApps();
+        if (active) setApps(latest);
+      } catch {
+        // Keep the last known deployment state during temporary API interruptions.
+      }
+    };
+    const timer = window.setInterval(() => void refreshDeployments(), 3000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [hasPendingDeployments]);
+
   const handleRefresh = () => {
     setRefreshing(true);
     loadDashboardData();
@@ -192,14 +194,19 @@ export default function DashboardPage() {
 
     let chosenImage = customImage.trim();
     let chosenPort = Number(appPort) || 8000;
+    if (!Number.isInteger(chosenPort) || chosenPort < 1 || chosenPort > 65535) {
+      setAppError('INTERNAL PORT MUST BE BETWEEN 1 AND 65535.');
+      setCreatingApp(false);
+      return;
+    }
+    if (!Number.isInteger(appRam) || appRam < 128) {
+      setAppError('ALLOCATED RAM MUST BE AT LEAST 128 MB.');
+      setCreatingApp(false);
+      return;
+    }
     let chosenSource = 'docker_image';
     let chosenGithub: string | undefined = undefined;
-
-    if (sourceType === 'preset') {
-      const preset = PRESETS[selectedPreset];
-      chosenImage = preset.image;
-      chosenPort = preset.port;
-    } else if (sourceType === 'github') {
+    if (sourceType === 'github') {
       if (!githubUrl.trim()) {
         setAppError('GITHUB REPOSITORY URL REQUIRED.');
         setCreatingApp(false);
@@ -207,6 +214,14 @@ export default function DashboardPage() {
       }
       chosenSource = 'github';
       chosenGithub = githubUrl.trim();
+      chosenImage = '';
+    } else if (sourceType === 'upload') {
+      if (!sourceFile) {
+        setAppError('SELECT A ZIP OR TAR.GZ SOURCE ARCHIVE.');
+        setCreatingApp(false);
+        return;
+      }
+      chosenSource = 'upload';
       chosenImage = '';
     } else {
       if (!chosenImage) {
@@ -220,7 +235,7 @@ export default function DashboardPage() {
       const payload: CreateAppPayload = {
         name: appName.trim().toLowerCase().replace(/\s+/g, '-'),
         source_type: chosenSource,
-        deployment_kind: 'docker_image',
+        deployment_kind: sourceType === 'docker' ? 'docker_image' : deploymentKind,
         docker_image: chosenImage || undefined,
         github_repo_url: chosenGithub,
         github_branch: githubBranch,
@@ -230,16 +245,16 @@ export default function DashboardPage() {
 
       const newApp = await apiCreateApp(payload);
 
-      try {
+      if (sourceType === 'upload' && sourceFile) {
+        await apiUploadAppSource(newApp.id, sourceFile);
         await apiDeployApp(newApp.id);
-      } catch (deployErr) {
-        console.warn('Initial deploy notice:', deployErr);
       }
 
       setShowDeployModal(false);
       setAppName('');
       setCustomImage('');
       setGithubUrl('');
+      setSourceFile(null);
       await loadDashboardData();
     } catch (err: any) {
       setAppError(err?.message || 'FAILED TO INITIALIZE CONTAINER DEPLOYMENT.');
@@ -315,34 +330,53 @@ export default function DashboardPage() {
 
   const handleDeleteApp = async (id: string, name: string) => {
     if (!confirm(`CONFIRM: PERMANENTLY DESTROY CONTAINER "${name}"?`)) return;
+    setDeletingAppId(id);
     try {
       await apiDeleteApp(id);
       await loadDashboardData();
     } catch (err: any) {
       alert(`Delete failed: ${err?.message}`);
+    } finally {
+      setDeletingAppId(null);
     }
   };
 
   const handleViewLogs = async (app: AppDeployment) => {
     setLogsModalApp(app);
-    setLoadingLogs(true);
-    try {
-      const res = await apiGetAppLogs(app.id);
-      if (Array.isArray(res)) {
-        setAppLogs(res);
-      } else if (res && Array.isArray((res as any).lines)) {
-        setAppLogs((res as any).lines);
-      } else if (res && Array.isArray((res as any).logs)) {
-        setAppLogs((res as any).logs);
-      } else {
-        setAppLogs(['[SYSTEM]: No stdout lines recorded yet. Container initializing.']);
-      }
-    } catch {
-      setAppLogs(['[ERROR]: Failed to fetch logs from hypervisor socket.']);
-    } finally {
-      setLoadingLogs(false);
-    }
+    setLogsType('build');
+    setAppLogs([]);
   };
+
+  useEffect(() => {
+    if (!logsModalApp) return;
+    let active = true;
+    const refreshLogs = async () => {
+      setLoadingLogs(true);
+      try {
+        const res = await apiGetAppLogs(logsModalApp.id, logsType);
+        const lines = Array.isArray(res) ? res : res?.lines || res?.logs || [];
+        if (active) {
+          setAppLogs(lines.length ? lines : [
+            logsType === 'build'
+              ? '[BUILD]: Build output will appear here when available.'
+              : logsType === 'runtime'
+                ? '[RUNTIME]: No container output yet. It appears after the app starts.'
+                : '[CRASH]: No failed deployment output recorded.',
+          ]);
+        }
+      } catch (error: any) {
+        if (active) setAppLogs([`[ERROR]: ${error?.message || 'Unable to fetch deployment logs.'}`]);
+      } finally {
+        if (active) setLoadingLogs(false);
+      }
+    };
+    void refreshLogs();
+    const timer = window.setInterval(() => void refreshLogs(), 2500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [logsModalApp, logsType]);
 
   const handleBuyPack = async (packId: string) => {
     try {
@@ -398,9 +432,9 @@ export default function DashboardPage() {
       <div className="min-h-screen bg-[#060606] text-[#F3F3EF] flex flex-col items-center justify-center font-mono">
         <div className="hud-micro text-vermilion mb-2 flex items-center gap-2">
           <span className="w-2 h-2 bg-vermilion inline-block animate-ping" />
-          <span>INITIALIZING CONSOLE TELEMETRY...</span>
+          <span>LOADING ACCOUNT...</span>
         </div>
-        <div className="hud-micro text-muted">CONNECTING TO GVISOR HYPERVISOR // SFO-01</div>
+        <div className="hud-micro text-muted">FETCHING PROJECTS AND USAGE</div>
       </div>
     );
   }
@@ -416,23 +450,30 @@ export default function DashboardPage() {
             <span>BLOCKHOST // SYS.CONSOLE</span>
           </Link>
           <span className="hidden sm:inline-block hud-micro text-muted">
-            CLUSTER: SFO-01 // BARE-METAL KERNEL
+            PLATFORM: BLOCKHOST CLOUD
           </span>
         </div>
+
+        <nav aria-label="Dashboard sections" className="flex items-center gap-3 hud-micro text-muted">
+          <Link href="/dashboard/apps" className="hover:text-foreground">APPS</Link>
+          <Link href="/dashboard/databases" className="hover:text-foreground">DATABASES</Link>
+          <Link href="/dashboard/vps" className="hover:text-foreground">VPS</Link>
+          <Link href="/dashboard/plans" className="hover:text-foreground">PLANS</Link>
+        </nav>
 
         {/* Right: Telemetry & User Controls */}
         <div className="flex items-center gap-3">
           <div className="hidden md:flex items-center gap-2 border border-hairline bg-[#0E0E0E] px-3 py-1 hud-micro">
             <span className="pulse-vermilion inline-block w-1.5 h-1.5 bg-vermilion" />
-            <span className="text-foreground">200 OK</span>
-            <span className="text-muted">// 14MS EDGE</span>
+            <span className="text-foreground">ACCOUNT</span>
+            <span className="text-muted">// USAGE STATUS</span>
           </div>
 
           <button
             onClick={() => setActiveTab('wallet')}
             className="hud-micro border border-hairline bg-[#0E0E0E] px-3 py-1 hover:border-vermilion transition-colors"
           >
-            CREDITS: <span className="text-vermilion font-bold">{credits?.balance ?? user?.blockcoin_balance ?? 0}</span> <span className="text-muted text-[9px]">($1/CREDIT)</span>
+            CREDITS: <span className="text-vermilion font-bold">{credits?.balance ?? user?.blockcoin_balance ?? 0}</span> <span className="text-muted text-[9px]">($0.01/CREDIT)</span>
           </button>
 
           <button
@@ -471,6 +512,12 @@ export default function DashboardPage() {
 
           {/* Quick Trigger Buttons */}
           <div className="flex items-center gap-3">
+            <Link href="/dashboard/apps" className="btn-brutalist px-4 py-2.5 text-xs font-bold">
+              [ MANAGE APPS ]
+            </Link>
+            <Link href="/dashboard/domains" className="btn-brutalist px-4 py-2.5 text-xs font-bold">
+              [ DOMAINS ]
+            </Link>
             <button
               onClick={() => {
                 setShowDeployModal(true);
@@ -586,7 +633,9 @@ export default function DashboardPage() {
                         <tr key={app.id} className="hover:bg-white/[0.02] transition-colors">
                           <td className="p-4">
                             <div className="font-bold text-foreground text-sm flex items-center gap-2">
-                              <span>{app.name}</span>
+                              <Link href={`/dashboard/apps?settings=${encodeURIComponent(app.id)}`} className="hover:text-vermilion hover:underline underline-offset-4" title={`Manage ${app.name}`}>
+                                {app.name}
+                              </Link>
                               <span className="hud-micro text-[9px] text-muted border border-hairline px-1.5 py-0.2">
                                 {app.source_type}
                               </span>
@@ -610,10 +659,19 @@ export default function DashboardPage() {
                               </span>
                             )}
                             {isBuilding && (
-                              <span className="text-muted font-bold flex items-center gap-1.5">
-                                <span className="w-1.5 h-1.5 bg-foreground inline-block animate-pulse" />
-                                [ COMPILING ]
-                              </span>
+                              <div className="text-muted font-bold flex items-start gap-1.5">
+                                <span className="w-1.5 h-1.5 mt-1 bg-foreground inline-block animate-pulse shrink-0" />
+                                <span>
+                                  <span className="block">[ {app.state === 'created' ? 'QUEUED' : 'IN PROGRESS'} ]</span>
+                                  <span className="block mt-1 max-w-[190px] text-[10px] font-normal normal-case leading-relaxed">
+                                    {app.build_progress || (app.state === 'created'
+                                      ? 'Waiting for a worker to pick up this deployment'
+                                      : app.source_type === 'github'
+                                        ? 'Cloning source from GitHub'
+                                        : 'Preparing the application container')}
+                                  </span>
+                                </span>
+                              </div>
                             )}
                             {isError && (
                               <span className="text-vermilion font-bold flex items-center gap-1.5">
@@ -667,11 +725,12 @@ export default function DashboardPage() {
                                 {isRunning ? '[ STOP ]' : '[ WAKE ]'}
                               </button>
                               <button
+                                disabled={deletingAppId === app.id}
                                 onClick={() => handleDeleteApp(app.id, app.name)}
-                                className="btn-brutalist px-2.5 py-1 text-[10px] text-muted hover:text-vermilion hover:border-vermilion"
+                                className="btn-brutalist px-2.5 py-1 text-[10px] text-muted hover:text-vermilion hover:border-vermilion disabled:opacity-50"
                                 title="Delete container"
                               >
-                                [ × ]
+                                {deletingAppId === app.id ? '[ STOPPING & DELETING… ]' : '[ × ]'}
                               </button>
                             </div>
                           </td>
@@ -725,15 +784,19 @@ export default function DashboardPage() {
                   </thead>
                   <tbody className="divide-y divide-hairline">
                     {databases.map((db) => {
-                      const connUri = db.connection_url || `${db.engine}://${db.db_username || 'user'}:••••@${db.internal_hostname}:${db.internal_port}/${db.db_name}`;
+                      const connUri = db.connection_url || (
+                        db.engine === 'redis'
+                          ? `redis://default:••••@${db.internal_hostname}:${db.internal_port}/0`
+                          : `${db.engine}://${db.db_username || 'user'}:••••@${db.internal_hostname}:${db.internal_port}/${db.db_name}`
+                      );
                       const isCopied = copiedId === db.id;
 
                       return (
                         <tr key={db.id} className="hover:bg-white/[0.02] transition-colors">
                           <td className="p-4">
-                            <div className="font-bold text-foreground text-sm">
+                            <Link href={`/dashboard/databases/${db.id}`} className="font-bold text-foreground text-sm hover:text-vermilion underline underline-offset-4 decoration-hairline">
                               {db.name}
-                            </div>
+                            </Link>
                             <div className="hud-micro text-vermilion text-[10px] mt-0.5 uppercase">
                               {db.engine} v{db.version}
                             </div>
@@ -797,31 +860,31 @@ export default function DashboardPage() {
           <div className="space-y-8">
             {/* Balance Overview Card */}
             <div className="border border-hairline bg-[#0A0A0A] p-6 sm:p-8">
-              <div className="hud-micro text-vermilion mb-1">// UNIFIED TOKEN LEDGER (1 CREDIT = $1.00 USD)</div>
+              <div className="hud-micro text-vermilion mb-1">// ACCOUNT WALLET (100 CREDITS = $1.00 USD)</div>
               <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-4">
                 <div>
                   <div className="font-display font-bold text-4xl sm:text-5xl text-foreground">
                     {credits?.balance ?? user?.blockcoin_balance ?? 0}
                   </div>
                   <div className="hud-micro text-muted mt-1">
-                    ESTIMATED VALUE: ~${credits?.usd_value != null ? Number(credits.usd_value).toFixed(2) : (credits?.balance != null ? Number(credits.balance).toFixed(2) : (user?.blockcoin_balance != null ? Number(user.blockcoin_balance).toFixed(2) : '0.00'))} USD
+                    ESTIMATED VALUE: ~${credits?.usd_value != null ? Number(credits.usd_value).toFixed(2) : (((credits?.balance ?? user?.blockcoin_balance ?? 0) / 100).toFixed(2))} USD
                   </div>
                 </div>
 
                 <div className="hud-micro text-muted text-xs max-w-sm normal-case">
-                  Tokens are universally shared across BlockHost Cloud compute, BlockHost Studio AI generation, and the `bh` CLI at a flat 1:1 rate ($1.00 per credit).
+                  Credits are account balance units. 100 credits equal USD $1.00. Services show their usage and charges in credits.
                 </div>
               </div>
             </div>
 
             {/* Credit Packs Grid */}
             <div>
-              <div className="hud-micro text-muted mb-4">// SELECT REPLENISHMENT BUNDLE (1 CREDIT = $1.00 USD)</div>
+              <div className="hud-micro text-muted mb-4">// SELECT REPLENISHMENT BUNDLE (100 CREDITS = $1.00 USD)</div>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
                 {[
-                  { id: 'starter', credits: 10, usd: 10, tag: 'STARTER // 1:1 PARITY' },
-                  { id: 'growth', credits: 55, usd: 50, tag: 'MOST POPULAR // +5 BONUS ($55 VALUE)' },
-                  { id: 'scale', credits: 120, usd: 100, tag: 'HIGH VELOCITY // +20 BONUS ($120 VALUE)' },
+                  { id: 'starter', credits: 1000, usd: 10, tag: 'STARTER' },
+                  { id: 'growth', credits: 5000, usd: 50, tag: 'GROWTH' },
+                  { id: 'scale', credits: 10000, usd: 100, tag: 'SCALE' },
                 ].map((pack) => (
                   <div key={pack.id} className="border border-hairline bg-[#0E0E0E] p-6 flex flex-col justify-between space-y-6">
                     <div>
@@ -830,7 +893,7 @@ export default function DashboardPage() {
                         {pack.credits.toLocaleString()} CREDITS
                       </div>
                       <div className="hud-micro text-muted text-xs mt-1">
-                        ${pack.usd} USD FLAT RATE (${(pack.credits / pack.usd).toFixed(2)}x VALUE // 1 CREDIT = $1 USD)
+                        ${pack.usd} USD
                       </div>
                     </div>
 
@@ -933,7 +996,7 @@ export default function DashboardPage() {
                   INGESTION SOURCE TYPE
                 </label>
                 <div className="grid grid-cols-3 gap-2">
-                  {(['preset', 'github', 'docker'] as const).map((t) => (
+                  {(['github', 'upload', 'docker'] as const).map((t) => (
                     <button
                       key={t}
                       type="button"
@@ -950,22 +1013,23 @@ export default function DashboardPage() {
                 </div>
               </div>
 
-              {sourceType === 'preset' && (
+              {(sourceType === 'github' || sourceType === 'upload') && (
                 <div>
                   <label className="block hud-micro text-muted mb-1 font-bold">
-                    SELECT RUNTIME TEMPLATE
+                    FRAMEWORK BUILD
                   </label>
                   <select
-                    value={selectedPreset}
-                    onChange={(e) => setSelectedPreset(e.target.value)}
+                    value={deploymentKind}
+                    onChange={(e) => setDeploymentKind(e.target.value)}
                     className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground focus:border-foreground focus:outline-none font-mono"
                   >
-                    {Object.entries(PRESETS).map(([k, v]) => (
-                      <option key={k} value={k}>
-                        {v.name} ({v.desc})
-                      </option>
-                    ))}
+                    <option value="dockerfile">Detect supported framework</option>
+                    <option value="nextjs">Next.js</option>
+                    <option value="fastapi">FastAPI</option>
+                    <option value="static_site">Static HTML / Nginx</option>
+                    <option value="xania">Xania</option>
                   </select>
+                  <p className="mt-2 text-[10px] text-muted normal-case">Django and PHP buildpacks are not implemented yet. Production source builds remain disabled until isolated builders are available.</p>
                 </div>
               )}
 
@@ -981,6 +1045,22 @@ export default function DashboardPage() {
                     placeholder="https://github.com/org/repo"
                     className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none font-mono"
                   />
+                  <input
+                    type="text"
+                    value={githubBranch}
+                    onChange={(e) => setGithubBranch(e.target.value)}
+                    placeholder="main"
+                    aria-label="Git branch"
+                    className="mt-2 w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground placeholder:text-muted/60 focus:border-foreground focus:outline-none font-mono"
+                  />
+                </div>
+              )}
+
+              {sourceType === 'upload' && (
+                <div>
+                  <label className="block hud-micro text-muted mb-1 font-bold" htmlFor="source-archive">SOURCE ARCHIVE</label>
+                  <input id="source-archive" type="file" accept=".zip,.tar.gz,.tgz" onChange={(e) => setSourceFile(e.target.files?.[0] || null)} className="w-full text-xs text-muted file:mr-3 file:border-0 file:bg-[#202020] file:px-3 file:py-2 file:text-xs file:text-foreground" />
+                  <p className="mt-2 text-[10px] text-muted normal-case">ZIP, TGZ, or TAR.GZ up to 100 MB. Include the app source and dependency manifest.</p>
                 </div>
               )}
 
@@ -1007,6 +1087,8 @@ export default function DashboardPage() {
                   <input
                     type="number"
                     value={appPort}
+                    min={1}
+                    max={65535}
                     onChange={(e) => setAppPort(Number(e.target.value))}
                     className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground font-mono"
                   />
@@ -1018,6 +1100,7 @@ export default function DashboardPage() {
                   <input
                     type="number"
                     value={appRam}
+                    min={128}
                     onChange={(e) => setAppRam(Number(e.target.value))}
                     className="w-full bg-[#141414] border border-hairline px-3 py-2 text-xs text-foreground font-mono"
                   />
@@ -1176,7 +1259,7 @@ export default function DashboardPage() {
               <div className="flex items-center gap-2">
                 <span className="w-2 h-2 bg-vermilion inline-block" />
                 <span className="hud-micro text-foreground font-bold">
-                  CONTAINER STDOUT // {logsModalApp.name} (PID 1)
+                  {logsType.toUpperCase()} LOGS // {logsModalApp.name}
                 </span>
               </div>
               <button
@@ -1187,9 +1270,27 @@ export default function DashboardPage() {
               </button>
             </div>
 
+            <div className="flex gap-2 border-b border-hairline pb-3" role="tablist" aria-label="Deployment log type">
+              {(['build', 'runtime', 'crash'] as const).map((type) => (
+                <button
+                  key={type}
+                  type="button"
+                  role="tab"
+                  aria-selected={logsType === type}
+                  onClick={() => setLogsType(type)}
+                  className={`border px-3 py-1 hud-micro uppercase ${logsType === type ? 'border-vermilion text-foreground' : 'border-hairline text-muted hover:text-foreground'}`}
+                >
+                  {type}
+                </button>
+              ))}
+              <span className="ml-auto hud-micro text-muted" aria-live="polite">
+                {loadingLogs ? 'REFRESHING...' : 'AUTO-REFRESH 2.5S'}
+              </span>
+            </div>
+
             <div className="bg-black border border-hairline p-4 min-h-[300px] max-h-[460px] overflow-y-auto font-mono text-xs text-muted leading-relaxed space-y-1">
               {loadingLogs ? (
-                <div className="text-vermilion">[ STREAMING HYPERVISOR BUFFER... ]</div>
+                <div className="text-vermilion">[ FETCHING LATEST LOGS... ]</div>
               ) : appLogs.length === 0 ? (
                 <div>No logs recorded yet.</div>
               ) : (
@@ -1202,9 +1303,7 @@ export default function DashboardPage() {
             </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-hairline">
-              <span className="hud-micro text-muted">
-                SOCKET STATUS: LIVE STREAMING // GVISOR ENCLAVE
-              </span>
+              <span className="hud-micro text-muted">{logsModalApp.state.toUpperCase()} // {logsType.toUpperCase()} OUTPUT</span>
               <button
                 onClick={() => handleCopy(appLogs.join('\n'), 'logs')}
                 className="btn-brutalist px-3 py-1 text-[10px]"

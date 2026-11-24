@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     minecraft_public_host: str = ""
     minecraft_port: int = 19132
     public_api_url: str = ""
+    public_web_url: str = "https://blockhost.io"
     public_app_base_domain: str = ""
     public_ingress_domain: str = ""
     public_ingress_ipv4: str = ""
@@ -163,6 +164,12 @@ class Settings(BaseSettings):
     contabo_api_user: str = ""
     contabo_api_password: str = ""
 
+    # ResellerClub domain registrar. Keep credentials server-side; sandbox is
+    # the default so enabling keys alone cannot place production orders.
+    resellerclub_api_key: str = ""
+    resellerclub_user_id: str = ""
+    resellerclub_environment: str = "sandbox"
+
     # Game Proxy – stable player-facing addresses across node migrations
     proxy_enabled: bool = False
     proxy_host: str = ""                # e.g., "play.blockhost.app" or the proxy VM's public IP
@@ -177,6 +184,8 @@ class Settings(BaseSettings):
 
     # When true: require Postgres, strong secrets, Alembic-only schema (no create_all).
     production_mode: bool = False
+    dev_expose_email_otp: bool = False
+    dev_expose_password_reset_token: bool = False
 
     # Comma-separated origins, or "*" for dev only.
     cors_origins: str = "*"

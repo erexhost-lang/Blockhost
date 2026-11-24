@@ -1,45 +1,17 @@
 <#
 .SYNOPSIS
-    BlockHost Pro — 1-Click Self-Hosted Installer for Windows PowerShell
+    BlockHost Platform — operator setup for Windows PowerShell
 .DESCRIPTION
-    Configures environment secrets, sets your Lemon Squeezy License Key,
-    and starts the BlockHost Pro container stack with Docker Compose.
-.PARAMETER LicenseKey
-    Your Lemon Squeezy License Key.
+    Configures environment secrets and starts BlockHost with Docker Compose.
 #>
 
-param (
-    [Parameter(Mandatory = $false)]
-    [string]$LicenseKey
-)
-
 Write-Host "=================================================================" -ForegroundColor Cyan
-Write-Host " 🚀 BlockHost Pro — 1-Click Windows Self-Hosted Setup" -ForegroundColor Cyan
+Write-Host " 🚀 BlockHost Platform — Operator Setup" -ForegroundColor Cyan
 Write-Host "=================================================================" -ForegroundColor Cyan
 
 # Verify Docker is running
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     Write-Error "❌ Docker is not installed or not found in PATH. Please install Docker Desktop for Windows."
-    exit 1
-}
-
-# Prompt for key if not passed
-if (-not $LicenseKey) {
-    if (Test-Path ".env") {
-        $found = Get-Content ".env" | Where-Object { $_ -match "^BLOCKHOST_LICENSE_KEY=(.+)$" }
-        if ($found) {
-            $LicenseKey = $matches[1].Trim()
-            Write-Host "Found existing license key in .env" -ForegroundColor Green
-        }
-    }
-}
-
-if (-not $LicenseKey) {
-    $LicenseKey = Read-Host "Enter your Lemon Squeezy License Key"
-}
-
-if (-not $LicenseKey) {
-    Write-Error "❌ A valid Lemon Squeezy license key is required to start BlockHost Pro."
     exit 1
 }
 
@@ -70,27 +42,9 @@ INTERNAL_API_TOKEN=$agentSec
 
 ADMIN_EMAIL=admin@blockhost.io
 ADMIN_PASSWORD=$adminPass
-
-BLOCKHOST_LICENSE_KEY=$LicenseKey
 APP_ENV=production
 "@
     Set-Content -Path ".env" -Value $envContent
-} else {
-    $lines = Get-Content ".env"
-    $hasKey = $false
-    $newLines = @()
-    foreach ($line in $lines) {
-        if ($line -match "^BLOCKHOST_LICENSE_KEY=") {
-            $newLines += "BLOCKHOST_LICENSE_KEY=$LicenseKey"
-            $hasKey = $true
-        } else {
-            $newLines += $line
-        }
-    }
-    if (-not $hasKey) {
-        $newLines += "BLOCKHOST_LICENSE_KEY=$LicenseKey"
-    }
-    Set-Content -Path ".env" -Value $newLines
 }
 
 Write-Host "Building and launching containers via Docker Compose..." -ForegroundColor Yellow
@@ -103,22 +57,7 @@ docker compose @composeArgs up -d --build
 $adminPrintEmail = (Get-Content ".env" | Where-Object { $_ -match "^ADMIN_EMAIL=(.+)$" } | ForEach-Object { $matches[1].Trim() })
 $adminPrintPass = (Get-Content ".env" | Where-Object { $_ -match "^ADMIN_PASSWORD=(.+)$" } | ForEach-Object { $matches[1].Trim() })
 
-$editionLabel = "PRO"
-if (Test-Path "src/blockhost_backend/edition.py") {
-    $line = Get-Content "src/blockhost_backend/edition.py" | Where-Object { $_ -match '^EDITION\s*=\s*"([^"]+)"' }
-    if ($line) { $editionLabel = $matches[1].ToUpper() }
-} elseif ($PWD.Path -like "*personal*") {
-    $editionLabel = "PERSONAL"
-} elseif ($PWD.Path -like "*reseller*") {
-    $editionLabel = "RESELLER"
-}
-
-$headerLine = "║                BLOCKHOST PRO SELF-HOSTED IS LIVE                  ║"
-if ($editionLabel -eq "PERSONAL") {
-    $headerLine = "║             BLOCKHOST PERSONAL SELF-HOSTED IS LIVE               ║"
-} elseif ($editionLabel -eq "RESELLER") {
-    $headerLine = "║             BLOCKHOST RESELLER SELF-HOSTED IS LIVE               ║"
-}
+$headerLine = "║                  BLOCKHOST PLATFORM IS RUNNING                    ║"
 
 Write-Host ""
 Write-Host "╔═══════════════════════════════════════════════════════════════════╗" -ForegroundColor Green
@@ -135,6 +74,6 @@ Write-Host "║                                                                 
 Write-Host "║  Connect with BlockHost CLI:                                      ║" -ForegroundColor Green
 Write-Host "║    bh login http://localhost:8000                                 ║" -ForegroundColor Green
 Write-Host "║                                                                   ║" -ForegroundColor Green
-Write-Host "║  Commercial license verified via Lemon Squeezy.                   ║" -ForegroundColor Green
+Write-Host "║  BlockHost operator stack is ready.                                ║" -ForegroundColor Green
 Write-Host "╚═══════════════════════════════════════════════════════════════════╝" -ForegroundColor Green
 Write-Host ""

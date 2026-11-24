@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
@@ -36,6 +36,7 @@ from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import BlockcoinReason, BlockcoinTransaction, PersonalAccessToken, User, utcnow
 from blockhost_backend.services.email import send_verification_email
 from blockhost_backend.services.pat_service import generate_pat
+from blockhost_backend.services.credit_ledger import append_credit_entry
 from blockhost_backend.services.auth_tokens import (
     issue_refresh_token,
     revoke_all_refresh_tokens,
@@ -43,6 +44,7 @@ from blockhost_backend.services.auth_tokens import (
     rotate_refresh_token,
     validate_refresh_token,
 )
+from blockhost_backend.services.auth_tokens import revoke_all_refresh_tokens
 from blockhost_backend.utils import generate_referrer_code
 from blockhost_backend.services.agent_client import dispatch_task
 
@@ -65,12 +67,6 @@ def _grant_referral_bonus(db: Session, user: User) -> None:
     """
     if user.referred_by_id is None:
         return
-    try:
-        from blockhost_backend.edition import EDITION
-        if EDITION == "personal":
-            return
-    except ImportError:
-        pass
     if BlockcoinTransaction is None:
         return
     already = db.execute(
@@ -94,11 +90,19 @@ def _grant_referral_bonus(db: Session, user: User) -> None:
             user.id,
         )
         return
-    user.blockcoin_balance += 10
+    append_credit_entry(
+        db,
+        user=user,
+        amount_credits=100,
+        entry_type="grant",
+        product="referral",
+        idempotency_key=f"referral:{user.id}",
+        metadata={"referred_by": str(user.referred_by_id)},
+    )
     db.add(
         BlockcoinTransaction(
             user_id=user.id,
-            amount=10,
+            amount=100,
             reason=BlockcoinReason.referral,
             meta={"referred_by": str(user.referred_by_id)},
         )
@@ -133,6 +137,15 @@ class LogoutRequest(BaseModel):
     refresh_token: str
 
 
+class PasswordResetRequest(BaseModel):
+    email: str
+
+
+class PasswordResetConfirm(BaseModel):
+    token: str = Field(min_length=32, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
+
+
 def _user_out(user: User) -> UserOut:
     return UserOut(
         id=user.id,
@@ -154,19 +167,38 @@ def _verification_otp_hash(*, email: str, otp: str) -> str:
     return hashlib.sha256(f"{normalized_email}:{otp}".encode("utf-8")).hexdigest()
 
 
-def _issue_email_verification(user: User, background_tasks: BackgroundTasks) -> None:
+def _issue_email_verification(user: User, background_tasks: BackgroundTasks) -> str:
     settings = get_settings()
     otp = _generate_email_otp()
     user.email_verification_otp_hash = _verification_otp_hash(email=user.email, otp=otp)
     user.email_verification_expires_at = utcnow() + timedelta(
         seconds=settings.email_verification_otp_expire_seconds
     )
-    dispatch_task(
+    if not settings.production_mode:
+        background_tasks.add_task(
+            send_verification_email,
+            to_email=user.email,
+            nickname=user.nickname,
+            otp=otp,
+        )
+        return otp
+
+    task = dispatch_task(
         "blockhost_backend.worker.tasks.send_verification_email",
         to_email=user.email,
         nickname=user.nickname,
         otp=otp,
     )
+    if task is None:
+        # Keep signup usable in local development without a Celery broker. In
+        # production this is a best-effort fallback; SMTP must still be set up.
+        background_tasks.add_task(
+            send_verification_email,
+            to_email=user.email,
+            nickname=user.nickname,
+            otp=otp,
+        )
+    return otp
 
 
 def _issue_auth_response(*, db: Session, user: User) -> AuthResponse:
@@ -195,11 +227,11 @@ def signup(
     db: Session = Depends(get_db),
     _: None = Depends(auth_rate_limit()),
 ) -> EmailVerificationRequiredResponse:
-    from blockhost_backend.edition import EDITION, REGISTRATION_ENABLED
-    if not REGISTRATION_ENABLED or EDITION == "personal":
+    from blockhost_backend.edition import REGISTRATION_ENABLED
+    if not REGISTRATION_ENABLED:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Public registration is disabled in Personal Edition. Owner account is managed via ADMIN_EMAIL.",
+            detail="Public registration is currently disabled on this BlockHost service.",
         )
 
     email = str(payload.email).lower()
@@ -224,7 +256,7 @@ def signup(
     )
     db.add(user)
     db.flush()
-    _issue_email_verification(user, background_tasks)
+    otp = _issue_email_verification(user, background_tasks)
 
     # Referral bonus is granted on email verification (_grant_referral_bonus),
     # not here: an account that can never verify must not be worth $1 of
@@ -236,6 +268,7 @@ def signup(
         status="verification_required",
         email=user.email,
         message="Check your email to verify your account.",
+        development_otp=otp if get_settings().dev_expose_email_otp and not get_settings().production_mode else None,
     )
 
 
@@ -311,10 +344,76 @@ def resend_verification(
     user = db.execute(
         select(User).where(User.email == str(payload.email).lower())
     ).scalar_one_or_none()
+    otp = None
     if user and user.deleted_at is None and user.auth_provider == "local" and user.email_verified_at is None:
-        _issue_email_verification(user, background_tasks)
+        otp = _issue_email_verification(user, background_tasks)
         db.commit()
-    return {"status": "ok", "message": "If this email exists, a verification email was sent."}
+    result = {"status": "ok", "message": "If this email exists, a verification email was sent."}
+    settings = get_settings()
+    if otp and settings.dev_expose_email_otp and not settings.production_mode:
+        result["development_otp"] = otp
+        result["message"] = "Local development code generated. Email delivery may be unavailable."
+    return result
+
+
+@router.post("/password-reset/request")
+def request_password_reset(
+    payload: PasswordResetRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(auth_rate_limit()),
+) -> dict:
+    """Issue a short-lived, one-use reset token without revealing account existence."""
+    email = str(payload.email).strip().lower()
+    check_rate_limit(f"rl:password-reset:{email}", limit=3, window_seconds=3600)
+    user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+    if user and user.deleted_at is None and user.auth_provider == "local":
+        raw_token = secrets.token_urlsafe(32)
+        user.password_reset_token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        user.password_reset_expires_at = utcnow() + timedelta(hours=1)
+        db.commit()
+        dispatch_task(
+            "blockhost_backend.worker.tasks.send_password_reset_email",
+            to_email=user.email,
+            nickname=user.nickname,
+            token=raw_token,
+        )
+    result = {"status": "ok", "message": "If this account can use password login, reset instructions will be sent."}
+    settings = get_settings()
+    if (
+        user
+        and user.deleted_at is None
+        and user.auth_provider == "local"
+        and not settings.production_mode
+        and settings.dev_expose_password_reset_token
+    ):
+        result["development_reset_token"] = raw_token
+        result["message"] = "Local development reset link generated. Email delivery may be unavailable."
+    return result
+
+
+@router.post("/password-reset/confirm")
+def confirm_password_reset(
+    payload: PasswordResetConfirm,
+    db: Session = Depends(get_db),
+    _: None = Depends(auth_rate_limit()),
+) -> dict:
+    token_hash = hashlib.sha256(payload.token.encode("utf-8")).hexdigest()
+    user = db.execute(
+        select(User).where(User.password_reset_token_hash == token_hash).with_for_update()
+    ).scalars().first()
+    if user is None or user.deleted_at is not None or _is_expired(user.password_reset_expires_at):
+        raise HTTPException(status_code=400, detail="Invalid or expired password reset token")
+    user.auth_hash = hash_password(payload.new_password)
+    user.password_reset_token_hash = None
+    user.password_reset_expires_at = None
+    revoke_all_refresh_tokens(db=db, user_id=user.id)
+    db.execute(
+        update(PersonalAccessToken)
+        .where(PersonalAccessToken.user_id == user.id, PersonalAccessToken.revoked_at.is_(None))
+        .values(revoked_at=utcnow())
+    )
+    db.commit()
+    return {"status": "ok", "message": "Password changed. Sign in again with your new password."}
 
 
 @router.post("/refresh")
@@ -445,12 +544,32 @@ def google_login(
 class PATCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    scopes: list[str] = Field(
+        default_factory=lambda: ["account:read", "account:write", "deployments:read", "deployments:write", "env:read", "env:write", "domains:read", "domains:write", "billing:read", "servers:read", "servers:write"],
+        min_length=1,
+        max_length=20,
+    )
+
+    @field_validator("scopes")
+    @classmethod
+    def validate_scopes(cls, value: list[str]) -> list[str]:
+        allowed = {
+            "account:read", "account:write", "deployments:read", "deployments:write",
+            "env:read", "env:write", "domains:read", "domains:write",
+            "billing:read", "servers:read", "servers:write",
+        }
+        unknown = sorted(set(value) - allowed)
+        if unknown:
+            raise ValueError(f"Unknown PAT scope(s): {', '.join(unknown)}")
+        return sorted(set(value))
+
 
 
 class PATOut(BaseModel):
     id: uuid.UUID
     name: str
     token_prefix: str
+    scopes: list[str]
     created_at: datetime
     expires_at: datetime | None = None
     last_used_at: datetime | None = None
@@ -476,6 +595,7 @@ def create_pat(
         name=payload.name,
         token_prefix=prefix,
         token_hash=token_hash,
+        scopes=payload.scopes,
         expires_at=expires_at,
     )
     db.add(row)
@@ -486,6 +606,7 @@ def create_pat(
         "name": row.name,
         "token": raw,
         "token_prefix": row.token_prefix,
+        "scopes": row.scopes,
         "created_at": row.created_at,
         "expires_at": row.expires_at,
         "note": "Store this token now — it is not retrievable later. Use it as a Bearer token or via `tiaga deploy --token`.",

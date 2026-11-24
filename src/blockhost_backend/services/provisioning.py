@@ -134,6 +134,14 @@ def _wait_for_agent_build(
             build_status = "running"
             status_data = {}
 
+        if revision and build_status not in ("success", "error", "unknown"):
+            progress = status_data.get("phase") or (
+                "Cloning repository from GitHub" if source_label == "GitHub" else "Building image from source"
+            )
+            if revision.build_logs != progress:
+                revision.build_logs = progress
+                db.commit()
+
         if build_status == "success":
             image_tag = status_data.get("image_tag")
             if not image_tag:
@@ -190,6 +198,9 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
         revision = _latest_revision(db, deployment.id)
         if deployment.github_repo_url:
             logger.info("Triggering GitHub build for %s on node %s", deployment.id, node.id)
+            if revision:
+                revision.build_logs = "Queued: preparing GitHub source"
+                db.commit()
             build_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-github"
             build_payload = {
                 "repo_url": deployment.github_repo_url,
@@ -309,6 +320,9 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
         agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/start"
         
         logger.info("Sending start request to agent at %s for deployment %s", agent_url, deployment.id)
+        if revision:
+            revision.build_logs = "Starting application container"
+            db.commit()
         
         payload = {
             "docker_image": deployment.docker_image,
@@ -343,6 +357,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
         deployment.restart_count = 0
         if revision:
             revision.status = DeploymentState.running
+            revision.build_logs = "Deployment is running"
             revision.image_tag = deployment.docker_image
             revision.deployed_at = datetime.now(timezone.utc)
             revision.is_active = True
@@ -436,9 +451,11 @@ def _database_image_and_env(database: DatabaseInstance) -> tuple[str, dict[str, 
         )
     if database.engine == DatabaseEngine.redis:
         command = ["redis-server", "--appendonly", "yes"]
+        env_vars: dict[str, str] = {}
         if password:
             command.extend(["--requirepass", password])
-        return (f"redis:{database.version}", {}, "/data", command)
+            env_vars["REDISCLI_AUTH"] = password
+        return (f"redis:{database.version}", env_vars, "/data", command)
     raise RuntimeError(f"Unsupported database engine: {database.engine}")
 
 

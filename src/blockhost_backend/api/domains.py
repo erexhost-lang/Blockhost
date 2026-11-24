@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,6 +20,7 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import AppDeployment, CustomDomain, DeploymentState, DomainStatus, Node, User
 from blockhost_backend.services.ingress import ingress_service
+from blockhost_backend.services.rate_limit import check_rate_limit
 try:
     from blockhost_backend.services.platform_billing import get_entitlements
 except ImportError:
@@ -92,6 +93,20 @@ def _get_deployment_for_user(deployment_id: uuid.UUID, user: User, db: Session) 
     return deployment
 
 
+def _domain_out(domain_rec: CustomDomain) -> DomainOut:
+    out = DomainOut.model_validate(domain_rec)
+    settings = get_settings()
+    cname_target = getattr(settings, "public_ingress_domain", "")
+    ingress_ip = getattr(settings, "public_ingress_ipv4", "")
+    route_record = (
+        f"CNAME  Host: {domain_rec.domain}  Value: {cname_target}"
+        if cname_target
+        else f"A      Host: {domain_rec.domain}  Value: {ingress_ip or 'contact support for ingress target'}"
+    )
+    out.dns_instructions = f"{route_record}\nTXT    Host: {domain_rec.domain}  Value: blockhost-verify={domain_rec.verification_token}"
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -151,14 +166,42 @@ def attach_custom_domain(
     db.refresh(domain_rec)
     logger.info("Attached domain %s (token=%s) to deployment %s", payload.domain, token, deployment.id)
     
-    out = DomainOut.model_validate(domain_rec)
-    cname_target = getattr(settings, "public_ingress_domain", getattr(settings, "public_ingress_ipv4", "ingress.example.com"))
-    txt_target = f"blockhost-verify={token}"
-    out.dns_instructions = f"Option 1: Create a CNAME record for {payload.domain} pointing to {cname_target}\nOption 2: Create a TXT record for {payload.domain} containing '{txt_target}'"
-    return out
+    return _domain_out(domain_rec)
 
 
 add_custom_domain = attach_custom_domain
+
+
+@router.get("/domains/availability")
+def check_resold_domain_availability(
+    domain: str = Query(..., min_length=1, max_length=253),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Check a domain at ResellerClub without creating an order or charge."""
+    check_rate_limit(f"rl:domain-availability:{user.id}", limit=30, window_seconds=60)
+    normalized = domain.strip().lower().rstrip(".")
+    if "." in normalized:
+        if not _DOMAIN_REGEX.fullmatch(normalized):
+            raise HTTPException(status_code=422, detail="Enter a valid domain name or name such as example.com or blockhost.")
+        name, tld = normalized.rsplit(".", 1)
+        tlds = (tld,)
+    else:
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", normalized):
+            raise HTTPException(status_code=422, detail="Enter a valid domain name, such as blockhost.")
+        name = normalized
+        from blockhost_backend.services.resellerclub import DEFAULT_TLDS
+        tlds = DEFAULT_TLDS
+    try:
+        from blockhost_backend.services.resellerclub import (
+            ResellerClubError,
+            check_domain_suggestions,
+        )
+
+        return check_domain_suggestions(name, tlds)
+    except ResellerClubError as exc:
+        detail = str(exc)
+        code = 503 if "not configured" in detail.lower() else 502
+        raise HTTPException(status_code=code, detail=detail) from exc
 
 
 
@@ -176,7 +219,7 @@ def list_custom_domains(
     domains = db.execute(
         select(CustomDomain).where(CustomDomain.deployment_id == deployment.id).order_by(CustomDomain.created_at.desc())
     ).scalars().all()
-    return [DomainOut.model_validate(d) for d in domains]
+    return [_domain_out(d) for d in domains]
 
 
 @router.post(
@@ -201,41 +244,76 @@ async def verify_custom_domain(
     expected_cname = getattr(settings, "public_ingress_domain", None)
     expected_txt = f"blockhost-verify={domain_rec.verification_token}"
     
-    dns_valid = ingress_service.verify_dns(
+    diagnostics = ingress_service.dns_diagnostics(
         domain_rec.domain, 
         expected_ip=expected_ip, 
         expected_cname=expected_cname, 
         expected_txt=expected_txt
     )
-    if not dns_valid:
+    if not diagnostics["valid"]:
         domain_rec.status = DomainStatus.failed
         domain_rec.error_message = f"DNS record for {domain_rec.domain} does not point to ingress host."
         db.commit()
         db.refresh(domain_rec)
         raise HTTPException(
             status_code=400,
-            detail=f"DNS verification failed for {domain_rec.domain}. Ensure CNAME points to ingress target.",
+            detail={
+                "message": f"DNS verification failed for {domain_rec.domain}.",
+                "diagnostics": diagnostics,
+            },
         )
-
-    # DNS verified! Update domain state
-    domain_rec.status = DomainStatus.active
-    domain_rec.ssl_active = True
-    domain_rec.error_message = None
 
     # If the deployment container is currently running and has a node, register route in Caddy immediately
     if deployment.state == DeploymentState.running and deployment.host_port and deployment.node_id:
         node = db.get(Node, deployment.node_id)
         if node and node.ip_address:
-            await ingress_service.register_route(
+            registered = await ingress_service.register_route(
                 domain=domain_rec.domain,
                 node_ip=node.ip_address,
                 host_port=deployment.host_port,
             )
+            if not registered:
+                domain_rec.error_message = "DNS is correct, but the ingress proxy could not register this domain."
+                db.commit()
+                raise HTTPException(status_code=502, detail=domain_rec.error_message)
+
+    domain_rec.status = DomainStatus.active
+    tls = ingress_service.tls_diagnostics(domain_rec.domain)
+    domain_rec.ssl_active = tls["valid"]
+    domain_rec.error_message = None if tls["valid"] else "DNS verified; TLS certificate is still pending or unavailable. Check again shortly."
 
     db.commit()
     db.refresh(domain_rec)
     logger.info("Successfully verified and activated domain %s", domain_rec.domain)
-    return DomainOut.model_validate(domain_rec)
+    return _domain_out(domain_rec)
+
+
+@router.get("/domains/{domain_id}/diagnostics")
+def get_domain_diagnostics(
+    domain_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    domain_rec = db.get(CustomDomain, domain_id)
+    if not domain_rec:
+        raise HTTPException(status_code=404, detail="Domain not found")
+    _get_deployment_for_user(domain_rec.deployment_id, user, db)
+
+    settings = get_settings()
+    diagnostics = ingress_service.dns_diagnostics(
+        domain_rec.domain,
+        expected_ip=settings.public_ingress_ipv4 or None,
+        expected_cname=settings.public_ingress_domain or None,
+        expected_txt=f"blockhost-verify={domain_rec.verification_token}",
+    )
+    tls = ingress_service.tls_diagnostics(domain_rec.domain)
+    domain_rec.ssl_active = tls["valid"]
+    if tls["valid"]:
+        domain_rec.error_message = None
+    elif diagnostics["valid"]:
+        domain_rec.error_message = "DNS is verified; the TLS certificate is pending or unavailable."
+    db.commit()
+    return {"dns": diagnostics, "tls": tls, "status": domain_rec.status.value}
 
 
 @router.delete(
@@ -277,8 +355,12 @@ async def get_domain_ssl_status(
         
     _get_deployment_for_user(domain_rec.deployment_id, user, db)
     
+    tls = ingress_service.tls_diagnostics(domain_rec.domain)
+    domain_rec.ssl_active = tls["valid"]
+    db.commit()
     return {
         "domain": domain_rec.domain,
-        "ssl_active": domain_rec.ssl_active,
-        "status": "active" if domain_rec.ssl_active else "pending"
+        "ssl_active": tls["valid"],
+        "status": "active" if tls["valid"] else "pending",
+        "tls": tls,
     }

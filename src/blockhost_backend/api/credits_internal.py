@@ -2,8 +2,8 @@
 
 Authenticated with the shared worker token (same trust model as
 /api/internal/servers). Products report token usage; Blockhost prices it
-against model_prices, deducts from the user's credit balance, and writes a
-blockcoin_ledger row. 1 credit = $1.00 USD.
+ against model_prices, deducts from the user's credit balance, and writes a
+ ledger row. 100 credits = $1.00 USD.
 """
 
 from __future__ import annotations
@@ -29,14 +29,15 @@ from blockhost_backend.database.schema import (
     ProcessedSpendKey,
     User,
 )
+from blockhost_backend.services.credit_ledger import append_credit_entry
 from blockhost_backend.services.rate_limit import check_rate_limit
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/internal/credits", tags=["credits-internal"])
 
-# 1 credit = $1.00 USD
-_CREDITS_PER_USD = 1
+# 100 credits = $1.00 USD (one credit is one cent).
+_CREDITS_PER_USD = 100
 
 # Editable defaults, upserted at startup (prices are USD per 1M tokens).
 MODEL_PRICE_SEED: list[dict[str, str]] = [
@@ -140,17 +141,21 @@ def spend_credits(
             detail="Insufficient credit balance",
         )
 
-    # Settle at most down to zero: a user with a residual balance finishes the
-    # in-flight prompt but never goes negative and never gets it fully free.
     charged = requested
     if charged > user.blockcoin_balance:
-        charged = user.blockcoin_balance
-        logger.warning(
-            "Spend clamped for user %s: requested %d credits, balance %d (model %s, key %s)",
-            user.id, requested, user.blockcoin_balance, body.model, body.idempotency_key,
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=f"Insufficient credit balance: need {requested}, have {user.blockcoin_balance}",
         )
-
-    user.blockcoin_balance = max(0, user.blockcoin_balance - charged)
+    append_credit_entry(
+        db,
+        user=user,
+        amount_credits=-charged,
+        entry_type="charge",
+        product=body.product,
+        idempotency_key=f"spend:{body.idempotency_key}",
+        metadata={"model": body.model, "prompt_tokens": body.prompt_tokens, "completion_tokens": body.completion_tokens},
+    )
 
     db.add(
         BlockcoinTransaction(
@@ -230,7 +235,15 @@ def spend_flat_credits(
             detail=f"Insufficient credit balance: need {body.credits}, have {user.blockcoin_balance}",
         )
 
-    user.blockcoin_balance -= body.credits
+    append_credit_entry(
+        db,
+        user=user,
+        amount_credits=-body.credits,
+        entry_type="charge",
+        product=body.product,
+        idempotency_key=f"spend:{body.idempotency_key}",
+        metadata=body.meta or {},
+    )
     db.add(
         BlockcoinTransaction(
             user_id=user.id,
@@ -286,30 +299,31 @@ def internal_meter_prompt(
     if body.is_byok or body.byok_key:
         return {
             "charged_credits": 0,
-            "balance": user.ai_credits_balance,
+            "balance": user.blockcoin_balance,
             "status": "ok",
             "mode": "byok",
         }
 
     cost = get_model_credit_cost(body.model)
-    if user.ai_credits_balance <= 0 or user.ai_credits_balance < cost:
+    if user.blockcoin_balance <= 0 or user.blockcoin_balance < cost:
         raise HTTPException(
             status_code=402,
             detail={
                 "error": "insufficient_ai_credits",
-                "message": "AI credits exhausted. Top up $6 for 500 credits or switch to a local BYOK key in bh.",
-                "ai_credits_balance": user.ai_credits_balance,
+                "message": "AI credits exhausted. Top up $6 for 600 credits or switch to a local BYOK key in bh.",
+                "credits_balance": user.blockcoin_balance,
                 "required_credits": cost,
-                "topup_pack": "$6 (500 credits)",
+                "topup_pack": "$6 (600 credits)",
                 "topup_url": "/api/credits/checkout/ai_500",
             },
         )
 
-    user.ai_credits_balance -= cost
-    db.commit()
+    # Preflight only: Studio settles the measured token cost through /spend.
+    # Deducting here as well caused prompts to be charged twice.
     return {
-        "charged_credits": cost,
-        "balance": user.ai_credits_balance,
+        "charged_credits": 0,
+        "balance": user.blockcoin_balance,
+        "estimated_credits": cost,
         "status": "ok",
         "mode": "managed",
     }
@@ -327,7 +341,9 @@ def get_balance(
     plan_tier_val = user.plan_tier.value if hasattr(user.plan_tier, "value") else str(user.plan_tier)
     return {
         "balance": user.blockcoin_balance,
-        "ai_credits_balance": user.ai_credits_balance,
+        "ai_credits_balance": user.blockcoin_balance,
+        "credits_unit": "USD cent",
+        "credits_per_usd": 100,
         "plan_tier": plan_tier_val,
         "plan": plan_tier_val,
     }

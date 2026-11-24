@@ -152,23 +152,17 @@ def _auto_sleeper_cycle() -> None:
             did = str(dep.id)
             agent_url = f"http://{dep.node.ip_address}:{dep.node.agent_port}/agent/deployments/{did}/network-rx"
 
-            # Metered usage (compute GB-hr + bandwidth GB delta) for every plan tier.
-            from blockhost_backend.edition import EDITION
-            if EDITION == "personal":
+            # Meter usage and enforce subscription allowances for each account.
+            try:
+                from blockhost_backend.services.platform_billing import (
+                    enforce_spend_limits,
+                    get_entitlements,
+                    meter_deployment,
+                )
+            except ImportError:
                 meter_deployment = lambda *a, **kw: None
                 enforce_spend_limits = lambda *a, **kw: None
                 get_entitlements = lambda *a, **kw: {"auto_sleep_minutes": None}
-            else:
-                try:
-                    from blockhost_backend.services.platform_billing import (
-                        enforce_spend_limits,
-                        get_entitlements,
-                        meter_deployment,
-                    )
-                except ImportError:
-                    meter_deployment = lambda *a, **kw: None
-                    enforce_spend_limits = lambda *a, **kw: None
-                    get_entitlements = lambda *a, **kw: {"auto_sleep_minutes": None}
 
             try:
                 with httpx.Client(timeout=5.0) as client:
@@ -234,9 +228,9 @@ def _auto_sleeper_cycle() -> None:
                 logger.warning("[auto-sleeper] Failed to check/sleep deployment %s: %s", did, e)
                 db.rollback()
 
-        # 5. Check if any node became very empty (<10% active RAM) to trigger consolidation (Reseller only)
+        # 5. Check whether a low-utilization node should be consolidated.
         from blockhost_backend.edition import EDITION
-        if EDITION == "reseller":
+        if EDITION == "hosted":
             try:
                 from blockhost_backend.database.schema import Node, NodeState
                 from blockhost_backend.services.node_rebalancer import _node_active_ram_ratio, _rebalance_cycle

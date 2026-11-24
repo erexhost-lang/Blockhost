@@ -77,12 +77,10 @@ services:
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-${AGENT_SECRET:-bh_internal_token_32_characters_rnd}}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      BLOCKHOST_LICENSE_KEY: ${BLOCKHOST_LICENSE_KEY}
       SOURCE_UPLOADS_DIR: data/source_uploads
       PORT: "8000"
     volumes:
       - blockhost_data:/app/data
-      - blockhost_license:/etc/blockhost
     depends_on:
       postgres:
         condition: service_healthy
@@ -116,7 +114,6 @@ services:
       SOURCE_UPLOADS_DIR: data/source_uploads
     volumes:
       - blockhost_data:/app/data
-      - blockhost_license:/etc/blockhost
     depends_on:
       postgres:
         condition: service_healthy
@@ -135,4 +132,3 @@ volumes:
   postgres_data:
   redis_data:
   blockhost_data:
-  blockhost_license:

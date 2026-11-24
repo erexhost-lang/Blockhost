@@ -13,6 +13,8 @@ import asyncio
 import logging
 import os
 import socket
+import ssl
+from datetime import datetime, timezone
 from typing import Any
 import dns.resolver
 import httpx
@@ -302,6 +304,36 @@ class IngressService:
             return True
         logger.warning("DNS verification failed for %s. No matching records found.", domain)
         return False
+
+    @staticmethod
+    def tls_diagnostics(domain: str, *, timeout_seconds: float = 3.0) -> dict[str, Any]:
+        """Check the public HTTPS endpoint and certificate hostname/expiry."""
+        result: dict[str, Any] = {
+            "domain": domain,
+            "valid": False,
+            "issuer": None,
+            "expires_at": None,
+            "error": None,
+        }
+        context = ssl.create_default_context()
+        try:
+            with socket.create_connection((domain, 443), timeout=timeout_seconds) as raw_socket:
+                with context.wrap_socket(raw_socket, server_hostname=domain) as tls_socket:
+                    certificate = tls_socket.getpeercert()
+            expires_at = certificate.get("notAfter")
+            if expires_at:
+                expiry = datetime.strptime(expires_at, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+                result["expires_at"] = expiry.isoformat()
+                result["valid"] = expiry > datetime.now(timezone.utc)
+            issuer_parts = certificate.get("issuer", [])
+            result["issuer"] = ", ".join(
+                f"{key}={value}" for group in issuer_parts for key, value in group
+            ) or None
+            if not result["valid"]:
+                result["error"] = "Certificate is expired or has no expiry information."
+        except Exception as exc:
+            result["error"] = str(exc)
+        return result
 
 
 ingress_service = IngressService()

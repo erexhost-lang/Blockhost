@@ -12,17 +12,35 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.core.security import TokenError, decode_token
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import User
-from blockhost_backend.services.pat_service import PAT_PREFIX, authenticate_pat
+from blockhost_backend.services.pat_service import PAT_PREFIX, authenticate_pat, authenticate_pat_with_scopes
 from blockhost_backend.services.rate_limit import check_rate_limit, get_client_ip
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
+def _required_pat_scope(request: Request) -> str:
+    path = request.url.path
+    method = request.method.upper()
+    mode = "read" if method in {"GET", "HEAD", "OPTIONS"} else "write"
+    if "/env" in path:
+        return f"env:{mode}"
+    if "/domains" in path:
+        return f"domains:{mode}"
+    if "/servers" in path:
+        return f"servers:{mode}"
+    if any(part in path for part in ("/apps", "/deployments", "/projects")):
+        return f"deployments:{mode}"
+    if "/billing" in path or "/credits" in path:
+        return "billing:read" if mode == "read" else "billing:write"
+    return "account:read" if mode == "read" else "account:write"
+
+
 def get_current_user(
     creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     token: str | None = None,
     db: Session = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]
 ) -> User:
     raw_token = creds.credentials if creds else token
     if not raw_token:
@@ -34,8 +52,13 @@ def get_current_user(
         # Not a valid JWT — personal access tokens (bh_pat_...) share the
         # Bearer slot for CLI/CI usage; anything else is rejected.
         if raw_token.startswith(PAT_PREFIX):
-            pat_user = authenticate_pat(db, raw_token)
-            if pat_user is not None:
+            pat_result = authenticate_pat_with_scopes(db, raw_token)
+            if pat_result is not None:
+                pat_user, scopes = pat_result
+                if request is not None:
+                    required = _required_pat_scope(request)
+                    if required not in scopes and "*" not in scopes:
+                        raise HTTPException(status_code=403, detail=f"Personal access token lacks scope: {required}")
                 db.commit()
                 return pat_user
         raise HTTPException(status_code=401, detail="Invalid access token")
@@ -99,9 +122,25 @@ def get_ws_user(
     return user
 
 
-async def get_admin_user(user: User = Depends(get_current_user)) -> User:
+async def get_admin_identity(user: User = Depends(get_current_user)) -> User:
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
+async def get_admin_user(
+    request: Request,
+    user: User = Depends(get_admin_identity),
+) -> User:
+    """Require enrolled TOTP for admin actions in production."""
+    if get_settings().production_mode:
+        from blockhost_backend.services.totp import verify_totp
+
+        if not user.admin_totp_enabled or not user.admin_totp_secret:
+            raise HTTPException(status_code=403, detail="Admin MFA enrollment required")
+        code = request.headers.get("x-admin-totp", "")
+        if not verify_totp(user.admin_totp_secret, code):
+            raise HTTPException(status_code=403, detail="Valid X-Admin-TOTP code required")
     return user
 
 

@@ -37,6 +37,7 @@ class EmailVerificationRequiredResponse(BaseModel):
     status: str
     email: EmailStr
     message: str
+    development_otp: str | None = None
 
 
 class VerifyEmailRequest(BaseModel):

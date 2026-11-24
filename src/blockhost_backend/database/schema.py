@@ -322,8 +322,14 @@ class User(Base):
     nickname: Mapped[str] = mapped_column(String(64), nullable=False)
     referrer_code: Mapped[str] = mapped_column(String(16), unique=True, index=True, nullable=False)
     referred_by_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
-    blockcoin_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Wallet is denominated in cents: 100 credits = USD $1.00.
+    blockcoin_balance: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     ai_credits_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    password_reset_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    password_reset_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    admin_totp_secret: Mapped[str | None] = mapped_column(EncryptedString(255), nullable=True)
+    admin_totp_pending_secret: Mapped[str | None] = mapped_column(EncryptedString(255), nullable=True)
+    admin_totp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     plan_tier: Mapped[PlanTier] = mapped_column(
         Enum(PlanTier), nullable=False, default=PlanTier.SANDBOX, server_default=PlanTier.SANDBOX.value
     )
@@ -406,6 +412,7 @@ class PersonalAccessToken(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     token_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    scopes: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -523,6 +530,9 @@ class BillingSubscription(Base):
         Enum(BillingSubscriptionStatus), index=True, nullable=False, default=BillingSubscriptionStatus.active
     )
     provider_subscription_id: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    provider_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    grace_period_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     plan_tier: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Hard ceiling on overage USD charged per month for platform plans.
     # NULL = plan default (Pro: $50); 0 = explicitly uncapped.
@@ -816,7 +826,7 @@ class BlockcoinTransaction(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
-    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
     reason: Mapped[BlockcoinReason] = mapped_column(Enum(BlockcoinReason), nullable=False)
     server_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("servers.id"), nullable=True)
     meta: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
@@ -847,8 +857,26 @@ class ProcessedSpendKey(Base):
     __tablename__ = "processed_spend_keys"
 
     key: Mapped[str] = mapped_column(String(160), primary_key=True)
-    charged_credits: Mapped[int] = mapped_column(Integer, nullable=False)
-    balance_after: Mapped[int] = mapped_column(Integer, nullable=False)
+    charged_credits: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    balance_after: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CreditLedgerEntry(Base):
+    """Append-only customer wallet entries, denominated in USD cents."""
+
+    __tablename__ = "credit_ledger_entries"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_credit_ledger_idempotency_key"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
+    amount_credits: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    entry_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    product: Mapped[str] = mapped_column(String(40), nullable=False, default="platform")
+    idempotency_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    metadata_json: Mapped[dict] = mapped_column("metadata", JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

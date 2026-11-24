@@ -24,6 +24,7 @@ from blockhost_backend.database.schema import (
     User,
     utcnow,
     AppDeployment,
+    DatabaseInstance,
     DeploymentState,
     HealthStatus,
 )
@@ -203,7 +204,9 @@ async def node_agent_websocket(
                 logger.warning("Node '%s' reconnecting from offline state. Initiating split-brain recovery.", node_name)
                 agent_port = register_data.get("agent_port", 9000)
                 try:
-                    async with httpx.AsyncClient(timeout=10.0) as client:
+                    # Agent traffic is private node-to-control-plane traffic; do
+                    # not route loopback/private addresses through host proxies.
+                    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
                         resp = await client.post(
                             f"{agent_base_url(ip=node_ip, port=agent_port)}/agent/halt-all",
                             headers=agent_headers(ip=node_ip, port=agent_port)
@@ -211,7 +214,7 @@ async def node_agent_websocket(
                         resp.raise_for_status()
                         logger.info("Split-brain recovery successful for node '%s'. Orphaned processes halted.", node_name)
                 except Exception as e:
-                    logger.error("Failed to halt orphaned processes on node '%s': %s", node_name, e)
+                    logger.error("Failed to halt orphaned processes on node '%s': %r", node_name, e)
                     await websocket.close(code=4003, reason="Split-brain recovery failed")
                     return
                 
@@ -367,6 +370,34 @@ async def node_agent_websocket(
                                 dep.state = DeploymentState.running
                     except (ValueError, Exception) as e:
                         logger.debug("Failed to reconcile running deployment %s: %s", dep_id_str, e)
+
+                # Reconcile managed database status against Docker's actual
+                # state instead of leaving stale "running" rows after a crash.
+                containers_by_deployment = {
+                    str(item.get("deployment_id")): item
+                    for item in running_deployments
+                    if item.get("deployment_id")
+                }
+                databases = db.execute(
+                    select(DatabaseInstance).where(DatabaseInstance.node_id == node_obj.id)
+                ).scalars().all()
+                for database in databases:
+                    if database.state == DeploymentState.suspended:
+                        continue
+                    container = containers_by_deployment.get(str(database.id))
+                    if not container:
+                        if database.state == DeploymentState.running:
+                            database.state = DeploymentState.error
+                        continue
+
+                    docker_state = container.get("state")
+                    health_state = container.get("health_status")
+                    if docker_state == "running" and health_state in (None, "healthy"):
+                        database.state = DeploymentState.running
+                    elif health_state == "starting" or database.state == DeploymentState.building:
+                        continue
+                    else:
+                        database.state = DeploymentState.error
                 
                 db.commit()
 
@@ -467,7 +498,7 @@ def provision_node_token(
         if count >= MAX_NODES:
             raise HTTPException(
                 status_code=403,
-                detail=f"Personal Edition is capped at {MAX_NODES} nodes. Upgrade to Reseller Edition for unlimited nodes.",
+                detail=f"This hosted deployment is capped at {MAX_NODES} nodes.",
             )
 
     node_name = payload.node_name or f"node-{secrets.token_hex(4)}"
@@ -598,7 +629,7 @@ def register_node(
         if count >= MAX_NODES:
             raise HTTPException(
                 status_code=403,
-                detail=f"Personal Edition is capped at {MAX_NODES} nodes. Upgrade to Reseller Edition for unlimited nodes.",
+                detail=f"This hosted deployment is capped at {MAX_NODES} nodes.",
             )
 
     plain_token = generate_agent_token()
@@ -873,9 +904,6 @@ def migrate_user(
     4. Verifies HTTP health on target_node, then cleans up containers on source_node.
     """
     _verify_admin_or_internal(request, db)
-    from blockhost_backend.edition import EDITION
-    if EDITION == "personal":
-        raise HTTPException(status_code=403, detail="Inter-node user migration is a Reseller Edition feature.")
     from blockhost_backend.services.node_migrator import migrate_user_between_nodes
     try:
         return migrate_user_between_nodes(
@@ -885,6 +913,8 @@ def migrate_user(
             db=db,
             verify_health=payload.verify_health,
         )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc))
     except Exception as exc:
         logger.error("Migration failed for user %s: %s", payload.user_id, exc)
         raise HTTPException(status_code=400, detail=str(exc))

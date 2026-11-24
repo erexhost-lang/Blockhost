@@ -1,10 +1,12 @@
-# Blockhost Cloud VPS — Managed VPS Reselling Implementation Plan
+# Blockhost Cloud VPS — Managed VPS Operations Plan
 
-Date: 2026-10-04 · Status: ready to execute · Owner: @seems
+> Internal planning document. The provider prices and margin figures below are historical estimates, not a current customer offer. Verify supplier invoices, recurring collection, support, backup, and failure costs before publishing or selling a VPS SKU.
+
+Date: 2026-10-04 · Status: planning only · Owner: @seems
 
 ## 1. Product & locked decisions
 
-**What we sell:** Managed VPS, white-labeled as **Blockhost Cloud VPS** (blockhost.io).
+**Service concept:** Managed VPS, operated as **Blockhost Cloud VPS** (blockhost.io).
 Customers get a full VPS (root SSH + IP + own OS, like an EC2 instance / droplet) PLUS a
 management layer: one-click app deploys, patching, firewall management, backups, monitoring,
 dashboard, support. Contabo is invisible — we are the hosting company, they are the supplier.

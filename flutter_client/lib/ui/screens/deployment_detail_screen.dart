@@ -187,10 +187,13 @@ class _DeploymentDetailScreenState extends State<DeploymentDetailScreen> {
   Future<void> _verifyDomain(String domainId) async {
     setState(() => _verifyingDomain = true);
     try {
-      await widget.state.api.verifyCustomDomain(domainId);
+      final domain = await widget.state.api.verifyCustomDomain(domainId);
       await _loadDomains();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Domain verified successfully!'), backgroundColor: Colors.green));
+        final message = domain.sslActive
+            ? 'DNS verified and HTTPS is active.'
+            : 'DNS verified. TLS certificate is still provisioning; check again shortly.';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message), backgroundColor: Colors.green));
       }
     } catch (e) {
       if (mounted) {
@@ -198,6 +201,49 @@ class _DeploymentDetailScreenState extends State<DeploymentDetailScreen> {
       }
     } finally {
       if (mounted) setState(() => _verifyingDomain = false);
+    }
+  }
+
+  Future<void> _showDomainDiagnostics(String domainId) async {
+    try {
+      final result = await widget.state.api.getDomainDiagnostics(domainId);
+      final dns = result['dns'] as Map<String, dynamic>? ?? {};
+      final tls = result['tls'] as Map<String, dynamic>? ?? {};
+      final records = dns['records'] as Map<String, dynamic>? ?? {};
+      final checks = dns['checks'] as Map<String, dynamic>? ?? {};
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1E293B),
+          title: const Text('Domain diagnostics', style: TextStyle(color: Colors.white)),
+          content: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('DNS ownership: ${checks['txt'] == true ? 'verified' : 'not verified'}', style: const TextStyle(color: Colors.white70)),
+                Text('A records: ${(records['a'] as List? ?? []).join(', ').isEmpty ? 'none found' : (records['a'] as List).join(', ')}', style: const TextStyle(color: Colors.white70)),
+                Text('CNAME records: ${(records['cname'] as List? ?? []).join(', ').isEmpty ? 'none found' : (records['cname'] as List).join(', ')}', style: const TextStyle(color: Colors.white70)),
+                const SizedBox(height: 12),
+                Text('HTTPS: ${tls['valid'] == true ? 'active' : 'pending or unavailable'}', style: const TextStyle(color: Colors.white70)),
+                if (tls['expires_at'] != null) Text('Certificate expires: ${tls['expires_at']}', style: const TextStyle(color: Colors.white54)),
+                if (tls['error'] != null) Text('TLS detail: ${tls['error']}', style: const TextStyle(color: Colors.amber)),
+                if ((dns['errors'] as List? ?? []).isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text((dns['errors'] as List).join('\n'), style: const TextStyle(color: Colors.amber)),
+                ],
+              ],
+            ),
+          ),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))],
+        ),
+      );
+      await _loadDomains();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not check domain: $e')));
+      }
     }
   }
 
@@ -658,7 +704,7 @@ class _DeploymentDetailScreenState extends State<DeploymentDetailScreen> {
                     children: [
                       Row(
                         children: [
-                          Icon(isActive ? Icons.lock : Icons.lock_open, color: isActive ? Colors.greenAccent : Colors.amber, size: 16),
+                          Icon(cd.sslActive ? Icons.lock : Icons.lock_open, color: cd.sslActive ? Colors.greenAccent : Colors.amber, size: 16),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(cd.domain, style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold)),
@@ -672,8 +718,8 @@ class _DeploymentDetailScreenState extends State<DeploymentDetailScreen> {
                           else if (isActive)
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                              decoration: BoxDecoration(color: Colors.greenAccent.withOpacity(0.2), borderRadius: BorderRadius.circular(4)),
-                              child: const Text('Active', style: TextStyle(color: Colors.greenAccent, fontSize: 10)),
+                              decoration: BoxDecoration(color: (cd.sslActive ? Colors.greenAccent : Colors.amber).withOpacity(0.2), borderRadius: BorderRadius.circular(4)),
+                              child: Text(cd.sslActive ? 'HTTPS active' : 'SSL pending', style: TextStyle(color: cd.sslActive ? Colors.greenAccent : Colors.amber, fontSize: 10)),
                             ),
                           const SizedBox(width: 8),
                           IconButton(
@@ -710,7 +756,12 @@ class _DeploymentDetailScreenState extends State<DeploymentDetailScreen> {
                       if (cd.errorMessage != null && cd.errorMessage!.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         Text(cd.errorMessage!, style: const TextStyle(color: Colors.redAccent, fontSize: 11)),
-                      ]
+                      ],
+                      TextButton.icon(
+                        onPressed: () => _showDomainDiagnostics(cd.id),
+                        icon: const Icon(Icons.fact_check_outlined, size: 16),
+                        label: const Text('Check DNS and HTTPS'),
+                      ),
                     ],
                   ),
                 );

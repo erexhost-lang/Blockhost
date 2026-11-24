@@ -1,5 +1,5 @@
-"""BlockHost Reseller Edition configuration (build-time compiled constant)."""
+"""BlockHost hosted platform configuration."""
 
-EDITION = "reseller"
+EDITION = "hosted"
 MAX_NODES = None
 REGISTRATION_ENABLED = True

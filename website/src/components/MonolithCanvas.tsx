@@ -122,6 +122,7 @@ class SimplexNoise {
 
 export default function MonolithCanvas() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fallbackRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -140,12 +141,21 @@ export default function MonolithCanvas() {
     );
     camera.position.set(0, 0, 7.2);
 
-    const renderer = new THREE.WebGLRenderer({
-      canvas,
-      alpha: true,
-      antialias: true,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        canvas,
+        alpha: true,
+        antialias: true,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      canvas.hidden = true;
+      if (fallbackRef.current) fallbackRef.current.hidden = false;
+      return;
+    }
+    canvas.hidden = false;
+    if (fallbackRef.current) fallbackRef.current.hidden = true;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -219,9 +229,17 @@ export default function MonolithCanvas() {
       renderer.setSize(window.innerWidth, window.innerHeight);
     };
 
+    const onContextLost = (event: Event) => {
+      event.preventDefault();
+      cancelAnimationFrame(animId);
+      canvas.hidden = true;
+      if (fallbackRef.current) fallbackRef.current.hidden = false;
+    };
+
     window.addEventListener('mousemove', onMouseMove, { passive: true });
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', onResize);
+    canvas.addEventListener('webglcontextlost', onContextLost);
 
     // Animation Loop
     let clock = new THREE.Clock();
@@ -300,17 +318,34 @@ export default function MonolithCanvas() {
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
       geometry.dispose();
       material.dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
+      canvas.hidden = false;
     };
   }, []);
 
   return (
-    <canvas
-      ref={canvasRef}
-      aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-10 select-none h-full w-full"
-    />
+    <>
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-10 select-none h-full w-full"
+      />
+      <div
+        ref={fallbackRef}
+        aria-hidden="true"
+        hidden
+        className="liquid-fallback pointer-events-none fixed inset-0 z-10 overflow-hidden"
+      >
+        <div className="liquid-monolith">
+          <span className="liquid-monolith__fold" />
+          <span className="liquid-monolith__ribbon" />
+          <span className="liquid-monolith__ember" />
+        </div>
+      </div>
+    </>
   );
 }

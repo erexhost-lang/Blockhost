@@ -37,8 +37,11 @@ from blockhost_backend.database.schema import (
 )
 from blockhost_backend.services.provisioning import provision_resource, suspend_resource
 from blockhost_backend.services.agent_client import dispatch_task
+from blockhost_backend.services.credit_ledger import append_credit_entry
 
 logger = logging.getLogger(__name__)
+
+PAYMENT_FAILURE_GRACE_DAYS = 7
 
 router = APIRouter(prefix="/api/billing", tags=["billing"])
 v1_router = APIRouter(prefix="/api/v1/billing", tags=["billing-v1"])
@@ -117,6 +120,18 @@ def _expires_at_from_paddle(data: dict, fallback: datetime) -> datetime:
         except ValueError:
             logger.warning("Unparseable next_billed_at from Paddle: %s", raw)
     return fallback
+
+
+def _event_time(payload: dict) -> datetime | None:
+    raw = str(payload.get("occurred_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        logger.warning("Unparseable Paddle occurred_at: %s", raw)
+        return None
 
 
 def _stamp_paddle_customer(db: Session, owner_id, data: dict) -> None:
@@ -278,6 +293,7 @@ async def paddle_webhook(
     )
 
     data = payload.get("data", {})
+    occurred_at = _event_time(payload)
     logger.info("Paddle webhook received event: %s (%s)", event_type, event_id)
 
     if event_type in ("subscription.created", "subscription.updated", "subscription.canceled"):
@@ -320,34 +336,57 @@ async def paddle_webhook(
             owner_id=owner_id,
         )
 
+        if sub and occurred_at and sub.provider_event_at and occurred_at <= sub.provider_event_at:
+            # Paddle retries can arrive out of order; do not resurrect a newer
+            # cancellation or overwrite a more recent subscription state.
+            db.commit()
+            return {"status": "ok", "ignored": "stale_event"}
+
         if event_type == "subscription.canceled" or status == "canceled":
             if sub:
                 sub.status = BillingSubscriptionStatus.cancelled
                 sub.provider_subscription_id = subscription_id
+                sub.cancel_at_period_end = False
+                sub.provider_event_at = occurred_at
 
             _suspend_resource_state(resource, resource_type)
             # Stop the physical container / unroute so canceled users do not keep burning compute.
             if resource_type != "platform":
                 dispatch_task("blockhost_backend.worker.tasks.suspend_resource", resource_type, resource_id)
         else:
+            provider_status = str(status or "active").lower()
+            target_status = (
+                BillingSubscriptionStatus.past_due
+                if provider_status in {"past_due", "paused"}
+                else BillingSubscriptionStatus.active
+            )
             platform_plan_id = _resolve_platform_plan_id(custom_data)
             if not sub:
                 now = utcnow()
                 if resource_type == "platform":
                     # Platform (Pro/Enterprise): no Minecraft plan, usage-based entitlements.
+                    expires_at = _expires_at_from_paddle(data, now + timedelta(days=30))
+                    grace_ends_at = (
+                        expires_at + timedelta(days=PAYMENT_FAILURE_GRACE_DAYS)
+                        if target_status == BillingSubscriptionStatus.past_due
+                        else None
+                    )
                     db.add(
                         BillingSubscription(
                             user_id=owner_id,
                             plan_id=None,
                             platform_plan_id=platform_plan_id,
-                            status=BillingSubscriptionStatus.active,
+                            status=target_status,
                             provider_subscription_id=subscription_id,
                             provider="paddle",
                             starts_at=now,
-                            expires_at=_expires_at_from_paddle(data, now + timedelta(days=30)),
+                            expires_at=expires_at,
                             resource_type="platform",
                             resource_id=None,
                             server_id=None,
+                            cancel_at_period_end=(data.get("scheduled_change") or {}).get("action") == "cancel",
+                            provider_event_at=occurred_at,
+                            grace_period_ends_at=grace_ends_at,
                         )
                     )
                 else:
@@ -370,30 +409,49 @@ async def paddle_webhook(
                         ).scalars().first()
 
                     if plan:
+                        expires_at = _expires_at_from_paddle(
+                            data, now + timedelta(days=plan.duration_days)
+                        )
+                        grace_ends_at = (
+                            expires_at + timedelta(days=PAYMENT_FAILURE_GRACE_DAYS)
+                            if target_status == BillingSubscriptionStatus.past_due
+                            else None
+                        )
                         db.add(
                             BillingSubscription(
                                 user_id=owner_id,
                                 plan_id=plan.id,
-                                status=BillingSubscriptionStatus.active,
+                                status=target_status,
                                 provider_subscription_id=subscription_id,
                                 provider="paddle",
                                 starts_at=now,
-                                expires_at=now + timedelta(days=plan.duration_days),
+                                expires_at=expires_at,
                                 resource_type=resource_type,
                                 resource_id=resource_id,
                                 server_id=resource_id if resource_type == "minecraft_server" else None,
+                                cancel_at_period_end=(data.get("scheduled_change") or {}).get("action") == "cancel",
+                                provider_event_at=occurred_at,
+                                grace_period_ends_at=grace_ends_at,
                             )
                         )
-                        dispatch_task("blockhost_backend.worker.tasks.provision_resource", resource_type, resource_id)
+                        if target_status == BillingSubscriptionStatus.active:
+                            dispatch_task("blockhost_backend.worker.tasks.provision_resource", resource_type, resource_id)
             else:
                 was_active = sub.status == BillingSubscriptionStatus.active
-                sub.status = BillingSubscriptionStatus.active
+                sub.status = target_status
                 sub.provider_subscription_id = subscription_id
+                sub.cancel_at_period_end = (data.get("scheduled_change") or {}).get("action") == "cancel"
+                sub.provider_event_at = occurred_at
                 # Renewals and plan changes: Paddle tells us the next billing date.
                 sub.expires_at = _expires_at_from_paddle(data, sub.expires_at)
+                sub.grace_period_ends_at = (
+                    sub.expires_at + timedelta(days=PAYMENT_FAILURE_GRACE_DAYS)
+                    if target_status == BillingSubscriptionStatus.past_due
+                    else None
+                )
                 if resource_type == "platform" and platform_plan_id:
                     sub.platform_plan_id = platform_plan_id
-                if not was_active and resource_type != "platform":
+                if not was_active and target_status == BillingSubscriptionStatus.active and resource_type != "platform":
                     dispatch_task("blockhost_backend.worker.tasks.provision_resource", resource_type, resource_id)
 
         db.commit()
@@ -429,7 +487,15 @@ async def paddle_webhook(
 
             _stamp_paddle_customer(db, buyer.id, data)
             credits = pack_meta["credits"]
-            buyer.blockcoin_balance += credits
+            append_credit_entry(
+                db,
+                user=buyer,
+                amount_credits=credits,
+                entry_type="grant",
+                product="credit_pack",
+                idempotency_key=f"paddle-credit:{event_id}",
+                metadata={"pack": pack, "paddle_event_id": event_id},
+            )
             db.add(
                 BlockcoinTransaction(
                     user_id=buyer.id,
@@ -447,7 +513,7 @@ async def paddle_webhook(
             # Top up OpenRouter key limit if user has an OpenRouter key provisioned
             try:
                 from blockhost_backend.services.openrouter_service import OpenRouterService
-                pack_usd = round(float(credits), 2)
+                pack_usd = round(float(credits) / 100, 2)
                 OpenRouterService.top_up_user_limit(buyer, pack_usd, db)
             except Exception as exc:
                 logger.warning("Failed to top up OpenRouter limit for user %s: %s", buyer.id, exc)

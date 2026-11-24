@@ -32,8 +32,8 @@ def hash_pat(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-def authenticate_pat(db: Session, raw_token: str) -> User | None:
-    """Resolve a PAT to its owning user, or None if unknown/revoked/expired."""
+def authenticate_pat_with_scopes(db: Session, raw_token: str) -> tuple[User, list[str]] | None:
+    """Resolve a PAT and its granted scopes, or None if invalid."""
     if not raw_token.startswith(PAT_PREFIX):
         return None
     row = db.execute(
@@ -51,4 +51,9 @@ def authenticate_pat(db: Session, raw_token: str) -> User | None:
         return None
     row.last_used_at = utcnow()
     db.add(row)
-    return user
+    return user, list(row.scopes or [])
+
+
+def authenticate_pat(db: Session, raw_token: str) -> User | None:
+    result = authenticate_pat_with_scopes(db, raw_token)
+    return result[0] if result else None

@@ -23,7 +23,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from blockhost_backend.config.config_manager import get_settings
@@ -88,11 +88,11 @@ PLATFORM_PLAN_SEED: list[dict] = [
         "is_custom": False,
         "sort_order": 0,
         "features": [
-            "Import your repo, deploy in seconds",
-            "Automatic CI/CD",
-            "Scale-to-zero (sleep after 15 min idle)",
-            "3 apps, 1 managed database",
-            "blockhost subdomains",
+            "Deploy up to 3 apps",
+            "1 managed database",
+            "Up to 1 GB RAM and 5 GB storage per app",
+            "150 compute GB-hours and 50 GB bandwidth per month",
+            "Apps may sleep after 15 minutes idle",
         ],
         "entitlements": {
             "max_apps": 3, "max_databases": 1,
@@ -108,7 +108,7 @@ PLATFORM_PLAN_SEED: list[dict] = [
         "id": "pro",
         "tier": "pro",
         "name": "Pro",
-        "tagline": "Everything you need to build and scale your app.",
+        "tagline": "Higher resource limits and custom domains.",
         "price_monthly": Decimal("20.00"),
         "currency": "USD",
         "paddle_price_id": "pri_01m3ram05ypr9jmwaws5924ygw",
@@ -118,11 +118,10 @@ PLATFORM_PLAN_SEED: list[dict] = [
         "features": [
             "All Hobby features, plus:",
             "$20 of included usage credit",
-            "Cold start prevention (no forced auto-sleep)",
-            "Free custom domains + automated TLS",
-            "Advanced spend management & usage alerts",
-            "Team collaboration",
-            "Usage-based overages (compute & bandwidth)",
+            "Apps do not automatically sleep",
+            "Custom domains with automated TLS",
+            "Usage alerts and account spend limits",
+            "Usage overages for compute and bandwidth",
         ],
         "entitlements": {
             "max_apps": 25, "max_databases": 10,
@@ -131,26 +130,22 @@ PLATFORM_PLAN_SEED: list[dict] = [
             "included_bandwidth_gb": 1000, "included_compute_gb_hr": 2000,
             "monthly_credit_usd": 20.0,
             "bandwidth_overage_per_gb": 0.15, "compute_overage_per_gb_hr": 0.0125,
-            "teams": True,
+            "teams": False,
         },
     },
     {
         "id": "enterprise",
         "tier": "enterprise",
         "name": "Enterprise",
-        "tagline": "Critical security, performance, observability, platform SLAs and support.",
+        "tagline": "Not currently available.",
         "price_monthly": None,
         "currency": "USD",
         "paddle_price_id": None,
-        "active": True,
+        "active": False,
         "is_custom": True,
         "sort_order": 2,
         "features": [
-            "All Pro features, plus:",
-            "Guest & team access controls (SCIM ready)",
-            "Multi-region compute & failover",
-            "99.99% SLA",
-            "Advanced support",
+            "This plan is not currently offered.",
         ],
         "entitlements": {
             "max_apps": -1, "max_databases": -1,
@@ -159,7 +154,7 @@ PLATFORM_PLAN_SEED: list[dict] = [
             "included_bandwidth_gb": 10000, "included_compute_gb_hr": 20000,
             "monthly_credit_usd": 0.0,
             "bandwidth_overage_per_gb": None, "compute_overage_per_gb_hr": None,
-            "teams": True,
+            "teams": False,
         },
     },
 ]
@@ -194,8 +189,18 @@ def get_platform_subscription(db: Session, user_id: uuid.UUID) -> BillingSubscri
         .where(
             BillingSubscription.user_id == user_id,
             BillingSubscription.resource_type == "platform",
-            BillingSubscription.status == BillingSubscriptionStatus.active,
-            BillingSubscription.expires_at > utcnow(),
+            BillingSubscription.status.in_([
+                BillingSubscriptionStatus.active,
+                BillingSubscriptionStatus.grace_period,
+                BillingSubscriptionStatus.past_due,
+            ]),
+            or_(
+                BillingSubscription.expires_at > utcnow(),
+                and_(
+                    BillingSubscription.status == BillingSubscriptionStatus.past_due,
+                    BillingSubscription.grace_period_ends_at > utcnow(),
+                ),
+            ),
         )
         .order_by(BillingSubscription.expires_at.desc())
         .limit(1)

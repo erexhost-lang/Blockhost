@@ -3,11 +3,7 @@
 > **The Central Compute, Ingress, and Identity Backbone of the Blockhost Ecosystem.**  
 > *Deploy Docker Web Apps, Managed Databases, and High-Density Game Servers with Heroku simplicity, zero-downtime blue/green cutovers, and instant TLS.*
 
-[![Buy on Lemon Squeezy](https://img.shields.io/badge/Lemon%20Squeezy-Get%20BlockHost%20Pro%20Kit%20($49%20One--Time)-blue?style=for-the-badge&logo=lemon)](https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro)
-
-> [!TIP]
-> **Commercial Self-Hosted Release Available:** Want to self-host your own cloud on any VPS or local machine?  
-> Get the **[BlockHost Pro Kit on Lemon Squeezy](https://blockhost.lemonsqueezy.com/checkout/buy/blockhost-pro)** (100% One-Time Purchase, Unlimited Personal & Client Apps, Cython C-compiled binaries, 1-Click Multi-OS Installer).
+BlockHost is operated as one hosted platform. Customers use a BlockHost account and subscription across Cloud, Tiaga, Studio, and VPS.
 
 ---
 
@@ -46,10 +42,10 @@ Blockhost is an integrated, developer-first cloud platform engineered to take so
 ```
 
 ### The 4 Pillars:
-1. **[Blockhost PaaS (Core)](file:///home/seems/blockhost)** *(this repository)*: Central control plane, worker node agents, dynamic Caddy ingress, blue/green deployment cutover, managed databases, and credit wallet.
-2. **[Blockhost CLI (`bh`)](file:///home/seems/Tiaga)**: Terminal AI pair programmer, local hot-reloading dev server, project synchronizer (`bh pull`), and cloud deployment runner (`bh deploy`).
-3. **[Blockhost Studio](file:///home/seems/trivia)**: Web-based AI vibe-coding IDE with live sandboxes, AST code synthesis, visual diff inspection, and 1-click cloud publishing.
-4. **[Blockhost Cloud VPS](file:///home/seems/blockhost-vps)**: Managed infrastructure tier that provisions, bootstraps, and hardens dedicated cloud VPS instances backed by the central wallet.
+1. **Blockhost PaaS (Core)** *(this repository)*: Central control plane, worker node agents, dynamic Caddy ingress, blue/green deployment cutover, managed databases, and credit wallet.
+2. **Blockhost CLI (`bh`, Tiaga)**: Terminal AI pair programmer, local hot-reloading dev server, project synchronizer (`bh pull`), and cloud deployment runner (`bh deploy`).
+3. **Blockhost Studio**: Web-based AI vibe-coding IDE with live sandboxes, AST code synthesis, visual diff inspection, and 1-click cloud publishing.
+4. **Blockhost Cloud VPS**: Managed infrastructure tier that provisions, bootstraps, and hardens dedicated cloud VPS instances backed by the central wallet.
 
 ---
 

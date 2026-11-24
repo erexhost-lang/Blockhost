@@ -30,7 +30,12 @@ except ImportError:
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.api.deployments import resolve_deployment_target
 from blockhost_backend.services.provisioning import provision_resource
-from blockhost_backend.services.agent_client import dispatch_task
+from blockhost_backend.services.agent_client import (
+    agent_base_url,
+    agent_headers,
+    agent_verify_kwargs,
+    dispatch_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +78,33 @@ def _connection_scheme(engine: DatabaseEngine) -> str:
     if engine == DatabaseEngine.postgresql:
         return "postgresql"
     return engine.value
+
+
+def _build_connection_url(
+    engine: DatabaseEngine,
+    username: str,
+    password: str | None,
+    hostname: str,
+    port: int,
+    db_name: str,
+) -> str:
+    pwd = password or ""
+    if engine == DatabaseEngine.redis:
+        # Standard Redis production URI format: redis://default:<password>@<host>:<port>/0
+        # Redis uses numeric database index (0-15) and authenticates with default user.
+        return f"redis://default:{pwd}@{hostname}:{port}/0"
+    scheme = _connection_scheme(engine)
+    return f"{scheme}://{username}:{pwd}@{hostname}:{port}/{db_name}"
+
+
+def _database_create_response(
+    db_instance: DatabaseInstance,
+    password: str,
+    connection_url: str,
+) -> DatabaseCreateOut:
+    data = DatabaseOut.model_validate(db_instance).model_dump()
+    data.update({"db_password": password, "connection_url": connection_url})
+    return DatabaseCreateOut.model_validate(data)
 
 def _generate_password(length: int = 16) -> str:
     alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
@@ -147,14 +179,18 @@ def create_database(
     db_id = uuid.uuid4()
     
     password = _generate_password(16)
-    db_name = payload.name.lower().replace(" ", "_").replace("-", "_") + "_db"
-    db_username = payload.name.lower().replace(" ", "_")[:16]
-
-    internal_port = 5432
-    if payload.engine == DatabaseEngine.mysql or payload.engine == DatabaseEngine.mariadb:
-        internal_port = 3306
-    elif payload.engine == DatabaseEngine.redis:
+    if payload.engine == DatabaseEngine.redis:
         internal_port = 6379
+        db_username = "default"
+        db_name = "0"
+    elif payload.engine == DatabaseEngine.mysql or payload.engine == DatabaseEngine.mariadb:
+        internal_port = 3306
+        db_name = payload.name.lower().replace(" ", "_").replace("-", "_") + "_db"
+        db_username = payload.name.lower().replace(" ", "_")[:16]
+    else:
+        internal_port = 5432
+        db_name = payload.name.lower().replace(" ", "_").replace("-", "_") + "_db"
+        db_username = payload.name.lower().replace(" ", "_")[:16]
 
     internal_hostname = f"db-{db_id.hex[:8]}.internal"
     
@@ -182,12 +218,16 @@ def create_database(
 
     dispatch_task("blockhost_backend.worker.tasks.provision_resource", "database_instance", str(db_instance.id))
 
-    connection_url = f"{_connection_scheme(payload.engine)}://{db_username}:{password}@{internal_hostname}:{internal_port}/{db_name}"
+    connection_url = _build_connection_url(
+        payload.engine,
+        db_username,
+        password,
+        internal_hostname,
+        internal_port,
+        db_name,
+    )
     
-    out = DatabaseCreateOut.model_validate(db_instance)
-    out.db_password = password
-    out.connection_url = connection_url
-    return out
+    return _database_create_response(db_instance, password, connection_url)
 
 @router.get("/{database_id}", response_model=DatabaseOut)
 def get_database(
@@ -196,6 +236,24 @@ def get_database(
     db: Session = Depends(get_db),
 ):
     return _get_database(db, database_id, user)
+
+
+@router.get("/{database_id}/credentials")
+def get_database_credentials(
+    database_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    database = _get_database(db, database_id, user)
+    connection_url = _build_connection_url(
+        database.engine,
+        database.db_username,
+        database.db_password,
+        database.internal_hostname,
+        database.internal_port,
+        database.db_name,
+    )
+    return {"db_password": database.db_password, "connection_url": connection_url}
 
 
 @router.post("/{database_id}/start", response_model=DatabaseOut)
@@ -222,12 +280,14 @@ def stop_database(
 ):
     db_instance = _get_database(db, database_id, user)
     if db_instance.node and db_instance.node.ip_address:
+        agent_url = f"{agent_base_url(db_instance.node)}/agent/databases/{db_instance.id}/stop"
         try:
-            settings = get_settings()
-            agent_url = f"{agent_base_url(db_instance.node)}/agent/databases/{db_instance.id}/stop"
-            httpx.post(agent_url, headers=agent_headers(db_instance.node), timeout=10.0)
-        except Exception as e:
-            logger.error("Failed to stop DB on agent: %s", e)
+            with httpx.Client(timeout=10.0, trust_env=False, **agent_verify_kwargs()) as client:
+                response = client.post(agent_url, headers=agent_headers(db_instance.node))
+                response.raise_for_status()
+        except httpx.HTTPError as e:
+            logger.exception("Failed to stop DB %s on agent", db_instance.id)
+            raise HTTPException(status_code=502, detail="Hosting worker could not stop the database. It is still listed; retry after checking worker connectivity.") from e
     db_instance.state = DeploymentState.suspended
     db.commit()
     db.refresh(db_instance)
@@ -240,9 +300,22 @@ def restart_database(
     db: Session = Depends(get_db),
 ):
     db_instance = _get_database(db, database_id, user)
+    if not db_instance.node or not db_instance.node.ip_address:
+        raise HTTPException(status_code=409, detail="Database is not assigned to an available hosting node.")
     db_instance.state = DeploymentState.building
     db.commit()
-    provision_resource("database_instance", str(db_instance.id))
+    restart_url = f"{agent_base_url(db_instance.node)}/agent/databases/{db_instance.id}/restart"
+    try:
+        with httpx.Client(timeout=75.0, trust_env=False, **agent_verify_kwargs()) as client:
+            response = client.post(restart_url, headers=agent_headers(db_instance.node))
+            response.raise_for_status()
+    except httpx.HTTPError as e:
+        logger.exception("Failed to restart DB %s on agent", db_instance.id)
+        db_instance.state = DeploymentState.error
+        db.commit()
+        raise HTTPException(status_code=502, detail="Hosting worker could not restart the database. Check its logs and retry.") from e
+    db_instance.state = DeploymentState.running
+    db.commit()
     db.refresh(db_instance)
     return db_instance
 
@@ -253,23 +326,17 @@ def delete_database(
     db: Session = Depends(get_db),
 ):
     db_instance = _get_database(db, database_id, user)
-    settings = get_settings()
-    
     node = db_instance.node
     if node and node.ip_address:
-        # 1. Stop the database container
-        try:
-            stop_url = f"{agent_base_url(node)}/agent/databases/{db_instance.id}/stop"
-            httpx.post(stop_url, headers=agent_headers(node), timeout=10.0)
-        except Exception as e:
-            logger.warning("Failed to stop DB container during delete: %s", e)
-        
-        # 2. Delete the database container and volume
+        # Keep the control-plane record if the worker could not remove the data.
         try:
             delete_url = f"{agent_base_url(node)}/agent/databases/{db_instance.id}/delete"
-            httpx.delete(delete_url, headers=agent_headers(node), timeout=10.0)
+            with httpx.Client(timeout=10.0, trust_env=False, **agent_verify_kwargs()) as client:
+                response = client.delete(delete_url, headers=agent_headers(node))
+                response.raise_for_status()
         except Exception as e:
-            logger.warning("Failed to delete DB on agent: %s", e)
+            logger.exception("Failed to delete DB %s on agent", db_instance.id)
+            raise HTTPException(status_code=502, detail="Hosting worker could not delete the database container and data. The database record was retained; retry after checking worker connectivity.") from e
     
     # 3. Cancel any billing subscriptions
     try:

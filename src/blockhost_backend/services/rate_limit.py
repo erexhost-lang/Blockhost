@@ -75,6 +75,17 @@ def check_rate_limit(key: str, *, limit: int, window_seconds: int) -> None:
     """Raise HTTP 429 if the key exceeded its limit within the window."""
     allowed = _redis_check(key, limit=limit, window_seconds=window_seconds)
     if allowed is None:
+        from blockhost_backend.config.config_manager import get_settings
+
+        if get_settings().production_mode:
+            # Per-process fallback multiplies effective limits across Uvicorn
+            # workers and resets counters on restart. Production must use the
+            # shared Redis counter or reject the request.
+            raise HTTPException(
+                status_code=503,
+                detail="Shared rate limiting is temporarily unavailable",
+                headers={"Retry-After": str(window_seconds)},
+            )
         allowed = _local_check(key, limit=limit, window_seconds=window_seconds)
     if not allowed:
         raise HTTPException(

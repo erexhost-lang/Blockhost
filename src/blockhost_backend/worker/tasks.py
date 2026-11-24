@@ -136,6 +136,13 @@ def send_verification_email(to_email: str, nickname: str, otp: str) -> None:
     _send(to_email=to_email, nickname=nickname, otp=otp)
 
 
+@shared_task(name="blockhost_backend.worker.tasks.send_password_reset_email", base=BlockhostTask)
+def send_password_reset_email(to_email: str, nickname: str, token: str) -> None:
+    from blockhost_backend.services.email import send_password_reset_email as _send
+
+    _send(to_email=to_email, nickname=nickname, token=token)
+
+
 # --- TTL hygiene --------------------------------------------------------------
 
 

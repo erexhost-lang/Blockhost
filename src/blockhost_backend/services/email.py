@@ -48,3 +48,19 @@ def send_verification_email(*, to_email: str, nickname: str, otp: str) -> None:
         subject="Verify your BlockHost email",
         text_body=body,
     )
+
+
+def send_password_reset_email(*, to_email: str, nickname: str, token: str) -> None:
+    settings = get_settings()
+    base = (settings.public_web_url or "https://blockhost.io").strip().rstrip("/")
+    if not base.startswith("http://") and not base.startswith("https://"):
+        base = f"https://{base}"
+    link = f"{base}/reset-password?token={token}"
+    send_email(
+        to_email=to_email,
+        subject="Reset your BlockHost password",
+        text_body=(
+            f"Hi {nickname},\n\nUse this one-time link to reset your BlockHost password:\n\n"
+            f"{link}\n\nIt expires in one hour. If you did not request this, ignore this email.\n"
+        ),
+    )

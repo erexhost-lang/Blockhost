@@ -1,5 +1,5 @@
 # ==============================================================================
-# BlockHost Pro — Multi-Stage Commercial Release Dockerfile
+# BlockHost hosted platform — internal production runtime Dockerfile
 #
 # Stage 1 (builder): Compiles proprietary orchestration modules with Cython
 # Stage 2 (runtime): Minimal slim production image containing .so binaries
@@ -39,9 +39,7 @@ RUN rm -f \
     src/blockhost_backend/orchestrator/billing_lifecycle.py \
     src/blockhost_backend/orchestrator/billing_lifecycle.c \
     src/blockhost_agent/evacuator.py \
-    src/blockhost_agent/evacuator.c \
-    src/blockhost_backend/services/license_guard.py \
-    src/blockhost_backend/services/license_guard.c && \
+    src/blockhost_agent/evacuator.c && \
     rm -rf /usr/local/lib/python3.11/site-packages/blockhost_backend \
            /usr/local/lib/python3.11/site-packages/blockhost_agent \
            /usr/local/lib/python3.11/site-packages/blockhost_backend-*.dist-info && \

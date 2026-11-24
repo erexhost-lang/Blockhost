@@ -2,12 +2,13 @@
 import io
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import docker
 
-from blockhost_backend.api.deployments import CreateDeploymentRequest
+from blockhost_backend.api.deployments import CreateDeploymentRequest, _convert_source_zip_to_tar
 from blockhost_backend.database.schema import SourceType
 from blockhost_backend.runtime.docker_runtime import DockerRuntime
 
@@ -34,6 +35,26 @@ def test_upload_request_valid_without_docker_image():
     )
     assert req.source_type == SourceType.upload
     assert req.docker_image is None
+
+
+def test_zip_source_is_converted_and_rejects_path_traversal():
+    with tempfile.TemporaryDirectory() as tmp:
+        zip_path = Path(tmp) / "source.zip"
+        tar_path = Path(tmp) / "source.tar.gz"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            archive.writestr("site/index.html", "<h1>hello</h1>")
+        _convert_source_zip_to_tar(str(zip_path), str(tar_path))
+        with tarfile.open(tar_path, "r:gz") as archive:
+            assert archive.extractfile("site/index.html").read() == b"<h1>hello</h1>"
+
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            archive.writestr("../escape.txt", "bad")
+        try:
+            _convert_source_zip_to_tar(str(zip_path), str(tar_path))
+        except ValueError as exc:
+            assert "unsafe path" in str(exc)
+        else:
+            raise AssertionError("Unsafe archive path should be rejected")
 
 
 def test_extract_source_tar_skips_traversal_and_special_members():
@@ -136,6 +157,39 @@ def test_docker_build_in_dir_writes_xania_dockerfile():
         assert "FROM python:3.12-slim" in content
         assert "pip install --no-cache-dir xania uvicorn" in content
         assert "uvicorn main:app" in content
+
+
+def test_framework_detection_generates_next_and_fastapi_builds():
+    runtime = DockerRuntime(client=MagicMock())
+    with tempfile.TemporaryDirectory() as tmp:
+        build_dir = Path(tmp)
+        (build_dir / "package.json").write_text('{"dependencies":{"next":"14"}}', encoding="utf-8")
+        runtime._write_generated_dockerfile(
+            build_dir,
+            deployment_kind="dockerfile",
+            internal_port=3000,
+            install_command=None,
+            build_command=None,
+            start_command=None,
+            output_directory=None,
+            runtime_version=None,
+        )
+        assert "FROM node:20-slim" in (build_dir / "Dockerfile").read_text(encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        build_dir = Path(tmp)
+        (build_dir / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+        runtime._write_generated_dockerfile(
+            build_dir,
+            deployment_kind="dockerfile",
+            internal_port=8000,
+            install_command=None,
+            build_command=None,
+            start_command=None,
+            output_directory=None,
+            runtime_version=None,
+        )
+        assert "FROM python:3.12-slim" in (build_dir / "Dockerfile").read_text(encoding="utf-8")
 
 
 def _start_deployment_with_image(runtime: DockerRuntime, deployment_id: str) -> None:

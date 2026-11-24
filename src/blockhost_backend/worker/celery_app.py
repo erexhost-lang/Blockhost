@@ -15,7 +15,8 @@ celery_app = Celery(
 celery_app.conf.task_routes = {
     "blockhost_backend.worker.tasks.provision_resource": {"queue": "provisioning"},
     "blockhost_backend.worker.tasks.suspend_resource": {"queue": "billing"},
-    "blockhost_backend.worker.tasks.send_email_verification": {"queue": "billing"},
+    "blockhost_backend.worker.tasks.send_verification_email": {"queue": "billing"},
+    "blockhost_backend.worker.tasks.send_password_reset_email": {"queue": "billing"},
     "blockhost_backend.worker.tasks.purge_expired_processed_keys": {"queue": "maintenance"},
     "blockhost_backend.worker.tasks.*": {"queue": "maintenance"},
 }

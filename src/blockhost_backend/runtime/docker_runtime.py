@@ -194,18 +194,22 @@ class DockerRuntime:
             "volumes": volumes or None,
             "mem_limit": f"{ram_limit_mb}m",
             "nano_cpus": int(cpu_limit * 1e9),
-            "restart_policy": {"Name": "unless-stopped"},
+            "restart_policy": (
+                {"Name": "on-failure", "MaximumRetryCount": 5}
+                if is_database
+                else {"Name": "unless-stopped"}
+            ),
             "labels": labels,
+            "security_opt": ["no-new-privileges:true"],
+            "cap_drop": ["ALL"],
+            "pids_limit": 256 if not is_database else 512,
+            "mem_swappiness": 0,
         }
         
-        # Apply security hardening
+        # Workloads do not need Linux capabilities to listen on their private
+        # container port; Docker publishes that port through the host proxy.
         if not is_database:
             run_kwargs.update({
-                "security_opt": ["no-new-privileges:true"],
-                "cap_drop": ["ALL"],
-                "cap_add": ["NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID"],
-                "pids_limit": 256,
-                "mem_swappiness": 0,
                 "user": "1000:1000",
             })
             if self._supports_swap():
@@ -213,10 +217,26 @@ class DockerRuntime:
             if self._supports_runsc():
                 run_kwargs["runtime"] = "runsc"
         else:
-            run_kwargs.update({
-                "pids_limit": 512,
-                "mem_swappiness": 0,
-            })
+            # Official database images initialize bind-mounted data directories
+            # as root, then drop to their service user (for example postgres).
+            # These narrowly scoped caps enable chown/permission setup and the
+            # entrypoint's UID/GID drop without granting network/admin powers.
+            run_kwargs["cap_add"] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+            healthcheck_test = None
+            if docker_image.startswith("postgres:"):
+                healthcheck_test = ["CMD-SHELL", 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"']
+            elif docker_image.startswith(("mysql:", "mariadb:")):
+                healthcheck_test = ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+            elif docker_image.startswith("redis:"):
+                healthcheck_test = ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+            if healthcheck_test:
+                run_kwargs["healthcheck"] = {
+                    "test": healthcheck_test,
+                    "interval": 5_000_000_000,
+                    "timeout": 3_000_000_000,
+                    "retries": 5,
+                    "start_period": 30_000_000_000,
+                }
             if self._supports_swap():
                 run_kwargs["memswap_limit"] = f"{ram_limit_mb * 2}m"
 
@@ -225,9 +245,12 @@ class DockerRuntime:
         if network_name:
             run_kwargs["network"] = network_name
             if network_aliases:
-                run_kwargs["networking_config"] = self.client.api.create_networking_config({
+                # containers.run wraps this mapping itself; passing a
+                # create_networking_config result here nests EndpointsConfig
+                # and Docker silently attaches the default endpoint instead.
+                run_kwargs["networking_config"] = {
                     network_name: self.client.api.create_endpoint_config(aliases=network_aliases)
-                })
+                }
 
         container = self.client.containers.run(
             **run_kwargs,
@@ -235,22 +258,28 @@ class DockerRuntime:
 
         host_port = self._extract_host_port(container, internal_port)
 
-        # Bounded wait (max ~2s) to ensure it doesn't immediately crash; exits
-        # early the moment the container is seen dead instead of always
-        # sleeping the full duration.
-        deadline = time.time() + 2.0
+        # Databases are not marked provisioned until their engine answers its
+        # health probe; HTTP apps retain the short process-start check here.
+        deadline = time.time() + (60.0 if is_database and run_kwargs.get("healthcheck") else 2.0)
         while True:
             container.reload()
             if container.status != "running":
                 break
+            if is_database and run_kwargs.get("healthcheck"):
+                health = container.attrs.get("State", {}).get("Health", {}).get("Status")
+                if health == "healthy":
+                    break
+                if health == "unhealthy":
+                    break
             if time.time() >= deadline:
                 break
             time.sleep(0.5)
-        if container.status != "running":
-            logger.error("Container %s failed to start. Status: %s", container_name, container.status)
+        health = container.attrs.get("State", {}).get("Health", {}).get("Status")
+        if container.status != "running" or (is_database and run_kwargs.get("healthcheck") and health != "healthy"):
+            logger.error("Container %s failed readiness. Status: %s, health: %s", container_name, container.status, health)
             logs = container.logs(tail=50).decode('utf-8', errors='replace')
             logger.error("Container logs: %s", logs)
-            raise RuntimeError(f"Container failed to start: {logs}")
+            raise RuntimeError(f"Container failed readiness (state={container.status}, health={health}): {logs}")
 
         if health_check_path and host_port:
             self._wait_for_http_health(container, bind_address, host_port, health_check_path)
@@ -343,18 +372,49 @@ class DockerRuntime:
             logger.info("No container found for deployment %s — nothing to stop", deployment_id)
             return
 
+        failures: list[str] = []
         for container in containers:
-            logger.info("Stopping container %s", container.name)
-            try:
-                container.stop(timeout=30)
-            except docker.errors.APIError as exc:
-                logger.warning("Error stopping container %s: %s", container.name, exc)
-
+            logger.info("Stopping and removing container %s", container.name)
             try:
                 container.remove(force=True)
                 logger.info("Removed container %s", container.name)
             except docker.errors.APIError as exc:
-                logger.warning("Error removing container %s: %s", container.name, exc)
+                logger.error("Error removing container %s: %s", container.name, exc)
+                failures.append(container.name)
+
+        remaining = self._find_containers(deployment_id)
+        if remaining:
+            names = ", ".join(container.name for container in remaining)
+            raise RuntimeError(f"Could not remove deployment containers: {names}")
+        if failures:
+            logger.info("Containers disappeared despite Docker API errors for %s: %s", deployment_id, failures)
+
+    def restart_deployment(self, deployment_id: str, *, timeout_seconds: int = 60) -> dict[str, Any]:
+        """Restart an existing container in place and wait for its health probe."""
+        container = self._find_active_container(deployment_id)
+        if container is None:
+            raise RuntimeError(f"No managed container found for deployment {deployment_id}")
+
+        container.restart(timeout=20)
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            container.reload()
+            state = container.attrs.get("State", {})
+            health = (state.get("Health") or {}).get("Status")
+            if container.status != "running":
+                break
+            if health in (None, "healthy"):
+                return {
+                    "container_id": container.id,
+                    "container_name": container.name,
+                    "health_status": health or "running",
+                }
+            if health == "unhealthy":
+                break
+            time.sleep(0.5)
+
+        logs = container.logs(tail=50).decode("utf-8", errors="replace")
+        raise RuntimeError(f"Container failed readiness after restart (state={container.status}): {logs}")
 
     def get_status(self, deployment_id: str) -> DeploymentStatus:
         container = self._find_active_container(deployment_id)
@@ -487,9 +547,58 @@ class DockerRuntime:
 
         dockerfile = build_dir / "Dockerfile"
         if dockerfile.exists():
+            from blockhost_backend.config.config_manager import get_settings
+
+            if get_settings().production_mode:
+                raise ValueError(
+                    "Customer-supplied Dockerfiles are disabled on shared production workers; "
+                    "use a supported managed runtime"
+                )
             return
 
+        from blockhost_backend.config.config_manager import get_settings
+        if get_settings().production_mode and any(
+            value for value in (install_command, build_command, start_command)
+        ):
+            raise ValueError(
+                "Custom install, build, and start commands are disabled on shared production workers"
+            )
+
         kind = (deployment_kind or "dockerfile").lower()
+        if kind == "dockerfile":
+            import json
+
+            package_file = build_dir / "package.json"
+            if (build_dir / "manage.py").is_file():
+                raise ValueError("Django source detected, but its managed buildpack is not available yet")
+            if (build_dir / "index.php").is_file():
+                raise ValueError("PHP source detected, but its managed buildpack is not available yet")
+            if package_file.is_file():
+                try:
+                    package = json.loads(package_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ValueError("Could not read package.json for framework detection") from exc
+                dependencies = {
+                    **package.get("dependencies", {}),
+                    **package.get("devDependencies", {}),
+                }
+                kind = "nextjs" if "next" in dependencies else "static_site"
+            elif (build_dir / "requirements.txt").is_file() or (build_dir / "pyproject.toml").is_file():
+                manifests = "\n".join(
+                    path.read_text(encoding="utf-8", errors="replace")
+                    for path in (build_dir / "requirements.txt", build_dir / "pyproject.toml", build_dir / "main.py", build_dir / "app.py")
+                    if path.is_file()
+                ).lower()
+                if "xania" in manifests:
+                    kind = "xania"
+                elif "fastapi" in manifests:
+                    kind = "fastapi"
+                else:
+                    raise ValueError("Python project not recognized. Select FastAPI/Xania or deploy a prebuilt image.")
+            elif (build_dir / "index.html").is_file() or (build_dir / "dist" / "index.html").is_file():
+                kind = "static_site"
+            else:
+                raise ValueError("Could not detect a supported framework. Add a supported manifest or choose one explicitly.")
         port = int(internal_port or 8080)
         if kind == "nextjs":
             node_version = runtime_version
@@ -641,6 +750,8 @@ class DockerRuntime:
                 )
             return
 
+        raise ValueError(f"Unsupported managed build framework: {kind}")
+
     def _docker_build_in_dir(
         self,
         build_dir: Path,
@@ -653,8 +764,17 @@ class DockerRuntime:
         start_command: str | None,
         output_directory: str | None,
         runtime_version: str | None,
+        progress_callback=None,
     ) -> str:
         """Write the generated Dockerfile (unless the source ships its own) and build."""
+        from blockhost_backend.config.config_manager import get_settings
+
+        if get_settings().production_mode:
+            raise RuntimeError(
+                "Source builds are disabled in production until a dedicated isolated builder "
+                "is configured. Deploy a prebuilt image or use a non-production environment."
+            )
+
         self._write_generated_dockerfile(
             build_dir,
             deployment_kind=deployment_kind,
@@ -667,6 +787,8 @@ class DockerRuntime:
         )
 
         logger.info("Building Docker image %s from %s", tag, build_dir)
+        if progress_callback:
+            progress_callback("Building Docker image")
         try:
             build_kwargs: dict[str, Any] = {
                 "path": str(build_dir),
@@ -788,6 +910,7 @@ class DockerRuntime:
         start_command: str | None = None,
         output_directory: str | None = None,
         runtime_version: str | None = None,
+        progress_callback=None,
     ) -> str:
         import subprocess
         import tempfile
@@ -815,6 +938,9 @@ class DockerRuntime:
                 logger.error("Git clone failed:\nSTDOUT:\n%s\nSTDERR:\n%s", result.stdout, result.stderr)
                 raise RuntimeError(f"Git clone failed: {result.stderr}")
 
+            if progress_callback:
+                progress_callback("Source cloned; preparing build image")
+
             return self._docker_build_in_dir(
                 build_dir,
                 tag,
@@ -825,6 +951,7 @@ class DockerRuntime:
                 start_command=start_command,
                 output_directory=output_directory,
                 runtime_version=runtime_version,
+                progress_callback=progress_callback,
             )
         finally:
             shutil.rmtree(build_dir, ignore_errors=True)
@@ -855,6 +982,8 @@ class DockerRuntime:
                 "name": c.name,
                 "deployment_id": c.labels.get(_LABEL_DEPLOYMENT_ID),
                 "state": state_info.get("Status", "unknown"),
+                "health_status": (state_info.get("Health") or {}).get("Status"),
+                "restart_count": state_info.get("RestartCount", 0),
                 "image": c.image.tags[0] if c.image.tags else str(c.image.id)[:19],
                 "host_port": host_port,
             })

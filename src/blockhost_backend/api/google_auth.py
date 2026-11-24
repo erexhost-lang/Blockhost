@@ -14,6 +14,7 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.core.security import create_access_token, create_refresh_token
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import BlockcoinReason, BlockcoinTransaction, User
+from blockhost_backend.services.credit_ledger import append_credit_entry
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -106,12 +107,20 @@ def google_login(
                 db.add(
                     BlockcoinTransaction(
                         user_id=user.id,
-                        amount=10,
+                        amount=100,
                         reason=BlockcoinReason.referral,
                         meta={"referred_by": str(referred_by_id)},
                     )
                 )
-                user.blockcoin_balance += 10
+                append_credit_entry(
+                    db,
+                    user=user,
+                    amount_credits=100,
+                    entry_type="grant",
+                    product="referral",
+                    idempotency_key=f"referral:{user.id}",
+                    metadata={"referred_by": str(referred_by_id)},
+                )
 
             db.commit()
             db.refresh(user)

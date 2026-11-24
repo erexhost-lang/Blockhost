@@ -19,7 +19,7 @@ TEST_USER_ID = uuid.uuid4()
 def test_user():
     user = MagicMock(spec=User)
     user.id = TEST_USER_ID
-    user.blockcoin_balance = 25  # $25.00 USD (1 credit = $1.00)
+    user.blockcoin_balance = 2500  # $25.00 USD (100 credits = $1.00)
     user.paddle_customer_id = None
     user.openrouter_key_hash = None
     user.openrouter_api_key_encrypted = None
@@ -33,6 +33,7 @@ def test_user_openrouter_key_provisioning_flow(test_user):
     from blockhost_backend.api.deps import get_current_user
 
     mock_db = MagicMock()
+    mock_db.execute.return_value.scalars.return_value.first.return_value = None
     app.dependency_overrides[get_db] = lambda: mock_db
     app.dependency_overrides[get_current_user] = lambda: test_user
 
@@ -125,9 +126,10 @@ def test_sync_user_usage_updates_balance(test_user):
 
     test_user.openrouter_key_hash = "hash_existing"
     test_user.openrouter_limit_usd = 25.0
-    test_user.blockcoin_balance = 25  # $25.00 USD (1 credit = $1.00)
+    test_user.blockcoin_balance = 2500  # $25.00 USD (100 credits = $1.00)
 
     mock_db = MagicMock()
+    mock_db.execute.return_value.scalars.return_value.first.return_value = None
     app.dependency_overrides[get_db] = lambda: mock_db
     app.dependency_overrides[get_current_user] = lambda: test_user
 
@@ -158,8 +160,8 @@ def test_sync_user_usage_updates_balance(test_user):
         assert data["usage_usd"] == 8.50
         assert data["limit_remaining_usd"] == 16.50
 
-        # Balance must now be 16 credits (25 - 9 credits for $8.50 usage)
-        assert test_user.blockcoin_balance == 16
+        # Balance must now be $16.50 (2,500 - 850 cent credits for $8.50 usage).
+        assert test_user.blockcoin_balance == 1650
         mock_db.commit.assert_called_once()
 
     app.dependency_overrides.clear()

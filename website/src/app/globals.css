@@ -129,3 +129,80 @@ html, body {
 .pulse-vermilion {
   animation: pulse-vermilion 1.6s ease-in-out infinite;
 }
+
+.liquid-monolith {
+  position: absolute;
+  top: 10vh;
+  left: 50%;
+  width: clamp(230px, 35vw, 440px);
+  height: min(78vh, 760px);
+  min-height: 420px;
+  transform: translateX(-50%) rotate(-5deg);
+  border: 1px solid rgba(202, 202, 193, 0.22);
+  border-radius: 43% 57% 54% 46% / 13% 19% 81% 87%;
+  background:
+    radial-gradient(ellipse at 34% 18%, rgba(185, 185, 175, 0.43), transparent 17%),
+    radial-gradient(ellipse at 67% 73%, rgba(105, 105, 99, 0.32), transparent 28%),
+    linear-gradient(112deg, #080808 8%, #242422 29%, #111110 46%, #30302d 61%, #080808 86%);
+  box-shadow:
+    inset 17px 0 24px rgba(0, 0, 0, 0.82),
+    inset -16px 0 28px rgba(0, 0, 0, 0.78),
+    34px 30px 80px rgba(0, 0, 0, 0.92);
+  animation: liquid-monolith-morph 13s ease-in-out infinite alternate;
+}
+
+.liquid-monolith__fold {
+  position: absolute;
+  inset: 4% 15% 2% 26%;
+  border-left: 1px solid rgba(231, 231, 220, 0.22);
+  border-radius: 48% 20% 41% 58%;
+  transform: rotate(11deg);
+  background: linear-gradient(102deg, rgba(255, 255, 244, 0.11), transparent 12% 75%, rgba(255, 255, 255, 0.035));
+  filter: blur(1px);
+}
+
+.liquid-monolith__ribbon {
+  position: absolute;
+  top: 43%;
+  left: -9%;
+  width: 118%;
+  height: 17%;
+  border-top: 1px solid rgba(235, 235, 224, 0.58);
+  border-bottom: 1px solid rgba(126, 126, 119, 0.38);
+  border-radius: 48% 52% 40% 60%;
+  transform: rotate(-18deg) skewY(-7deg);
+  background: linear-gradient(180deg, rgba(210, 210, 198, 0.13), rgba(5, 5, 5, 0.32) 48%, rgba(255, 255, 255, 0.045));
+  box-shadow: 0 0 22px rgba(228, 228, 217, 0.08);
+}
+
+.liquid-monolith__ember {
+  position: absolute;
+  right: 13%;
+  bottom: 23%;
+  width: 17%;
+  height: 2px;
+  border-radius: 50%;
+  background: #e63900;
+  box-shadow: 0 0 12px 2px rgba(230, 57, 0, 0.42);
+  transform: rotate(-32deg);
+}
+
+@keyframes liquid-monolith-morph {
+  0% {
+    border-radius: 43% 57% 54% 46% / 13% 19% 81% 87%;
+    transform: translateX(-50%) rotate(-5deg) scaleX(0.98);
+  }
+  50% {
+    border-radius: 52% 48% 45% 55% / 17% 12% 88% 83%;
+  }
+  100% {
+    border-radius: 46% 54% 59% 41% / 10% 22% 78% 90%;
+    transform: translateX(-50%) rotate(3deg) scaleX(1.025);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .liquid-monolith {
+    animation: none;
+  }
+}

@@ -73,7 +73,7 @@ export default function BrutalistFooter() {
             </li>
             <li>
               <Link href="/status" className="text-muted hover:text-foreground transition-colors">
-                System Status (99.99%)
+                Service Status
               </Link>
             </li>
             <li>

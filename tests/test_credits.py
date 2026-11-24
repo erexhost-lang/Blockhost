@@ -64,10 +64,10 @@ def test_price_spend_math():
     from blockhost_backend.api.credits_internal import price_spend
 
     price = _price()  # $2.50 in / $10.00 out per Mtok
-    # 100k input + 50k output = $0.25 + $0.50 = $0.75 -> 1 credit (1 credit = $1.00)
-    assert price_spend(price, 100_000, 50_000) == 1
-    # 1M input tokens alone -> $2.50 -> 3 credits
-    assert price_spend(price, 1_000_000, 0) == 3
+    # 100 credits = $1.00; $0.75 usage costs 75 credits.
+    assert price_spend(price, 100_000, 50_000) == 75
+    # 1M input tokens alone -> $2.50 -> 250 credits.
+    assert price_spend(price, 1_000_000, 0) == 250
     # tiny usage still meters at 1 credit
     assert price_spend(price, 1, 1) == 1
 
@@ -76,8 +76,8 @@ def test_price_spend_cheap_model():
     from blockhost_backend.api.credits_internal import price_spend
 
     price = _price(pattern="gpt-4o-mini", usd_in="0.15", usd_out="0.60")
-    # $0.75 -> 1 credit
-    assert price_spend(price, 1_000_000, 1_000_000) == 1
+    # $0.15 + $0.60 = $0.75 -> 75 cents.
+    assert price_spend(price, 1_000_000, 1_000_000) == 75
 
 
 # --- price lookup ------------------------------------------------------------
@@ -129,15 +129,16 @@ def test_spend_happy_path(mock_db):
     mock_db.get.side_effect = db_get
     result = MagicMock()
     result.scalars.return_value.all.return_value = [price]
+    result.scalars.return_value.first.return_value = None
     mock_db.execute.return_value = result
 
     resp = client.post("/api/internal/credits/spend", json=_spend_body())
     assert resp.status_code == 200, resp.text
     data = resp.json()
-    assert data["charged_credits"] == 1
-    assert data["balance"] == 999
-    assert user.blockcoin_balance == 999
-    assert mock_db.add.call_count == 2  # ledger row + idempotency key
+    assert data["charged_credits"] == 75
+    assert data["balance"] == 925
+    assert user.blockcoin_balance == 925
+    assert mock_db.add.call_count == 3  # ledger row, compatibility row, idempotency key
     mock_db.commit.assert_called()
 
 
@@ -155,6 +156,7 @@ def test_spend_insufficient_balance(mock_db):
         return None
 
     mock_db.get.side_effect = db_get
+    mock_db.execute.return_value.scalars.return_value.first.return_value = None
     result = MagicMock()
     result.scalars.return_value.all.return_value = [_price()]
     mock_db.execute.return_value = result
@@ -204,12 +206,12 @@ def test_spend_requires_internal_token(mock_db):
     assert resp.status_code in (401, 403)
 
 
-def test_spend_clamps_to_balance(mock_db):
-    """A residual balance settles the in-flight prompt down to exactly zero — never negative, never free."""
+def test_spend_rejects_insufficient_balance(mock_db):
+    """Do not silently settle a prompt for less than its measured cost."""
     from blockhost_backend.database.schema import ProcessedSpendKey, User as UserModel
 
     _override_internal_auth()
-    user = _user(balance=1)  # spend would cost 3 credits ($2.50)
+    user = _user(balance=1)  # spend costs 250 credits ($2.50)
 
     def db_get(model, key):
         if model is ProcessedSpendKey:
@@ -224,15 +226,8 @@ def test_spend_clamps_to_balance(mock_db):
     mock_db.execute.return_value = result
 
     resp = client.post("/api/internal/credits/spend", json=_spend_body(prompt_tokens=1_000_000, completion_tokens=0))
-    assert resp.status_code == 200, resp.text
-    data = resp.json()
-    assert data["charged_credits"] == 1
-    assert data["balance"] == 0
-    assert user.blockcoin_balance == 0
-    rows = _ledger_rows(mock_db)
-    assert len(rows) == 1
-    assert rows[0].amount == -1
-    assert rows[0].meta["requested_credits"] == 3
+    assert resp.status_code == 402, resp.text
+    assert user.blockcoin_balance == 1
 
 
 # --- internal token split ------------------------------------------------------
@@ -316,6 +311,7 @@ def test_webhook_credit_pack_credits_balance(mock_db):
         return None
 
     mock_db.get.side_effect = db_get
+    mock_db.execute.return_value.scalars.return_value.first.return_value = None
 
     payload = {
         "event_id": "evt_" + uuid.uuid4().hex,
@@ -344,10 +340,10 @@ def test_webhook_credit_pack_credits_balance(mock_db):
         )
 
     assert resp.status_code == 200, resp.text
-    assert buyer.blockcoin_balance == 10  # starter pack credited (1 credit = $1.00)
+    assert buyer.blockcoin_balance == 1_000  # $10 pack, represented in cents
     rows = _ledger_rows(mock_db)
     assert len(rows) == 1
-    assert rows[0].amount == 10
+    assert rows[0].amount == 1_000
 
 
 def test_webhook_credit_pack_unknown_user_ignored(mock_db):

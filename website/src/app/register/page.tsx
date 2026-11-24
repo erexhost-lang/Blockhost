@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { apiSignup, apiLogin } from '@/lib/api';
+import { apiSignup, apiVerifyEmail, apiResendVerification } from '@/lib/api';
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -13,6 +13,10 @@ export default function RegisterPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [verificationPending, setVerificationPending] = useState(false);
+  const [otp, setOtp] = useState('');
+  const [developmentOtp, setDevelopmentOtp] = useState<string | null>(null);
+  const [resending, setResending] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,19 +30,49 @@ export default function RegisterPage() {
     try {
       const res = await apiSignup(email, password, nickname || undefined);
       if (res?.status === 'verification_required') {
-        setMessage('PROVISION SUCCESSFUL. PLEASE VERIFY EMAIL OR PROCEED TO LOGIN.');
-      }
-      try {
-        await apiLogin(email, password);
-        router.push('/dashboard');
+        setVerificationPending(true);
+        setDevelopmentOtp(res.development_otp || null);
+        setMessage(`Account created. Enter the 6-digit verification code sent to ${email}.`);
         return;
-      } catch {
-        setMessage('CREDENTIAL GENERATED. PLEASE AUTHORIZE VIA LOGIN.');
       }
     } catch (err: any) {
-      setError(err?.message || 'PROVISIONING REJECTED BY ORCHESTRATOR.');
+      if (err?.message === 'Email already registered') {
+        setVerificationPending(true);
+        setDevelopmentOtp(null);
+        setMessage(`This email already has an account. Resend a verification code to ${email} if it is not verified.`);
+      } else {
+        setError(err?.message || 'PROVISIONING REJECTED BY ORCHESTRATOR.');
+      }
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      await apiVerifyEmail(email, otp);
+      router.push('/dashboard');
+    } catch (err: any) {
+      setError(err?.message || 'The verification code is invalid or expired.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResend = async () => {
+    setResending(true);
+    setError(null);
+    try {
+      const res = await apiResendVerification(email);
+      setMessage(res.message || 'If the account is awaiting verification, a new code was sent.');
+      setDevelopmentOtp(res.development_otp || null);
+    } catch (err: any) {
+      setError(err?.message || 'Could not resend the verification code.');
+    } finally {
+      setResending(false);
     }
   };
 
@@ -58,7 +92,7 @@ export default function RegisterPage() {
           <span>BLOCKHOST // SYS.PROVISION</span>
         </Link>
         <div className="hud-micro text-muted">
-          CLUSTER ENCLAVE: SFO-01 // NO CREDIT CARD REQUIRED
+          CREATE A BLOCKHOST ACCOUNT
         </div>
       </div>
 
@@ -91,7 +125,46 @@ export default function RegisterPage() {
             </div>
           )}
 
+          {developmentOtp && verificationPending && (
+            <div role="status" className="mb-6 border border-amber-500/50 bg-amber-500/10 p-4 text-sm text-amber-200">
+              <div className="hud-micro text-amber-300">LOCAL DEVELOPMENT CODE</div>
+              <div className="mt-2 font-mono text-2xl font-bold tracking-[0.2em]">{developmentOtp}</div>
+              <div className="mt-2 text-xs normal-case text-amber-100/70">This code is exposed only when the backend explicitly enables local OTP testing.</div>
+            </div>
+          )}
+
           {/* Form */}
+          {verificationPending ? (
+            <form onSubmit={handleVerify} className="space-y-4">
+              <div>
+                <label htmlFor="verification-code" className="block hud-micro text-muted mb-1.5 font-bold">
+                  EMAIL VERIFICATION CODE
+                </label>
+                <input
+                  id="verification-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9]{6}"
+                  maxLength={6}
+                  value={otp}
+                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  required
+                  className="w-full bg-[#121212] border border-hairline px-3.5 py-3 text-center text-lg tracking-[0.3em] text-foreground focus:border-foreground focus:outline-none font-mono"
+                />
+              </div>
+              <button type="submit" disabled={loading || otp.length !== 6} className="w-full btn-brutalist-vermilion py-3 text-xs font-bold disabled:opacity-50">
+                {loading ? '[ VERIFYING... ]' : '[ VERIFY EMAIL AND CONTINUE ]'}
+              </button>
+              <button type="button" onClick={handleResend} disabled={resending} className="w-full btn-brutalist py-3 text-xs font-bold disabled:opacity-50">
+                {resending ? '[ SENDING... ]' : '[ RESEND VERIFICATION CODE ]'}
+              </button>
+              <button type="button" onClick={() => { setVerificationPending(false); setMessage(null); setError(null); }} className="w-full text-xs text-muted hover:text-foreground py-2">
+                Use a different email
+              </button>
+            </form>
+          ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label className="block hud-micro text-muted mb-1.5 font-bold">
@@ -147,6 +220,7 @@ export default function RegisterPage() {
               {loading ? '[ INITIALIZING ENCLAVE... ]' : '[ PROVISION DEVELOPER ACCOUNT ]'}
             </button>
           </form>
+          )}
 
           {/* Switch to Login */}
           <div className="mt-6 pt-5 border-t border-hairline text-center hud-micro text-muted">

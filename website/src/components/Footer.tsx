@@ -15,7 +15,7 @@ const COLUMNS: { title: string; links: { label: string; href: string; external?:
     title: 'Resources',
     links: [
       { label: 'Docs (Blockhost CLI)', href: 'https://github.com/seems/blockhost-cli', external: true },
-      { label: 'Status & Edge Health', href: '#', external: false },
+      { label: 'Service status', href: '/status', external: false },
       { label: 'Changelog', href: 'https://github.com/seems/blockhost-cli/releases', external: true },
     ],
   },
@@ -40,7 +40,7 @@ export default function Footer() {
               <span className="text-[15px] font-semibold tracking-tight text-white">Blockhost</span>
             </div>
             <p className="mt-4 max-w-xs text-xs sm:text-sm leading-relaxed text-zinc-500">
-              The high-speed eco-cloud platform for full-stack Python, Next.js, and Docker applications.
+              A hosted developer platform for deploying web apps, with VPS and AI tooling in the same account.
             </p>
           </div>
           {COLUMNS.map((col) => (
@@ -76,7 +76,7 @@ export default function Footer() {
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
             </span>
-            <span>All global edge nodes operational</span>
+            <span>Public status feed not yet available</span>
           </div>
         </div>
       </div>
