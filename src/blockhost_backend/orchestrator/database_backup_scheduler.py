@@ -55,7 +55,7 @@ def dispatch_daily_database_backups() -> None:
                     
                 timestamp = now.strftime("%Y%m%d_%H%M%S")
                 s3_key = f"{prefix}{timestamp}.backup"
-                agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_instance.id}/backup"
+                agent_url = f"{agent_base_url(node)}/agent/databases/{db_instance.id}/backup"
                 
                 payload = {
                     "engine": db_instance.engine.value,
@@ -66,7 +66,7 @@ def dispatch_daily_database_backups() -> None:
                 }
                 
                 try:
-                    with httpx.Client(timeout=300.0) as client:
+                    with httpx.Client(timeout=300.0, trust_env=False, **agent_verify_kwargs()) as client:
                         resp = client.post(
                             agent_url,
                             headers=agent_headers(node),

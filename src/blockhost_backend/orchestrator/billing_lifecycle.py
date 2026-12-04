@@ -74,6 +74,7 @@ class BillingLifecycleOrchestrator:
         for app in apps:
             app.state = DeploymentState.stopped
             if app.node:
+                from blockhost_backend.services.ingress import node_ingress_address
                 try:
                     agent_post(app.node, f"/agent/deployments/{app.id}/stop", timeout=5.0)
                 except Exception as exc:
@@ -447,7 +448,7 @@ class BillingLifecycleOrchestrator:
                         loop.create_task(
                             self.ingress.register_route(
                                 domain=d,
-                                node_ip=target_node.public_ipv4 or "127.0.0.1",
+                                node_ip=node_ingress_address(target_node),
                                 host_port=app.host_port or 3000,
                             )
                         )
@@ -455,7 +456,7 @@ class BillingLifecycleOrchestrator:
                         asyncio.run(
                             self.ingress.register_route(
                                 domain=d,
-                                node_ip=target_node.public_ipv4 or "127.0.0.1",
+                                node_ip=node_ingress_address(target_node),
                                 host_port=app.host_port or 3000,
                             )
                         )

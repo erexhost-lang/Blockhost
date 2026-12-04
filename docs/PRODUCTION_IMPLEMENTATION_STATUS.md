@@ -6,6 +6,12 @@ This document separates code that now exists from launch conditions that still r
 
 ## Implemented in this repository
 
+- Studio publishes now have a dedicated Node server runtime with `better-sqlite3`, fresh persistent `/data/db.sqlite3`, and optional `server/routes/` modules. Local workspace databases remain excluded from uploads. Core offers owner-checked SQLite info/table/query routes and enforces the configured storage ceiling.
+- Node records can store WireGuard address and peer public key. Agent calls, wake forwarding, and app ingress prefer the overlay address; `REQUIRE_PRIVATE_NODE_INGRESS=true` fails closed when a node has no overlay address. Node bootstrap scripts bind agent listeners to loopback by default unless an operator supplies the private interface address.
+- Core now has owner-scoped imported VPS records, status/event reads, and an SSH-key update path through the authenticated node agent. `scripts/import_legacy_vps.py` supports dry-run/apply with conflict reporting and preserves old app deployments as compatibility references.
+- Core accepts the legacy VPS agent heartbeat/event WebSocket protocol for imported token hashes. Legacy Compose control actions still depend on the legacy service during migration.
+- New public VPS orders remain disabled. The import and API work does not yet move recurring billing, provider retries, termination, or recovery jobs into Core.
+
 - Wallet denomination is 100 credits per USD $1.00. Wallet mutations use an append-only credit ledger, with a versioned balance and ledger API. Existing blockcoin history is migrated and opening entries reconcile historical direct balance changes. Run `python scripts/report_credit_ledger_reconciliation.py` after migration and before accepting payments.
 - Credit spend rejects insufficient balances and uses idempotency keys. Studio preflight no longer charges a second time; measured token usage is settled once through BlockHost.
 - Paddle subscription events ignore older provider timestamps, track scheduled cancellation, preserve access until the paid-through date, and allow a seven-day grace after that date on payment failure. Subscription cancellation schedules the provider cancellation instead of locally downgrading immediately.
@@ -25,6 +31,15 @@ This document separates code that now exists from launch conditions that still r
 5. **Margin and VPS:** replace historical estimates with supplier invoices, observed resource use, payment/support costs, and tested recurring collection. Keep VPS out of broad public acquisition until per-SKU contribution margin and failed-provision compensation are measured.
 6. **Operations:** use durable queue configuration, off-node backups and artifacts, disk alerts/quotas, database recovery, node replacement, and an external ingress appropriate to the selected provider. Run disposable fault drills and publish only measured RPO/RTO and service availability.
 7. **Account security and support:** verify password reset delivery, enroll every production admin in MFA, confirm PAT scope enforcement for all routes, and staff abuse, billing, incident, and customer-data requests.
+
+## Still blocks managed VPS and database launch
+
+1. **WireGuard operations:** node identity/address storage and private address selection are implemented, but key generation, peer configuration, firewall policy, ingress participation, and staging connectivity checks still require infrastructure setup. Keep strict private ingress and VPS ordering closed until those checks pass.
+2. **Public database gateway:** managed PostgreSQL and Redis still do not have the planned TLS gateway, unique external endpoint allocation, or direct-port exposure tests. Keep database containers private and do not publish external connection endpoints until the gateway is deployed and verified.
+3. **Core VPS lifecycle:** the legacy importer and owner read/key paths exist, but Core ordering, billing event processing, provider lifecycle jobs, termination, interrupted-provisioning recovery, and reconciliation workers remain to be ported. Do not enable orders.
+4. **Launch acceptance:** the focused code tests do not replace staging tests for overlay traffic, dynamic Caddy certificates, live Studio runtime builds, DB TLS clients, provider billing, or VPS recovery.
+
+Use [the staging network and VPS acceptance gate](STAGING_NETWORK_AND_VPS_ACCEPTANCE.md) to collect the outstanding operator evidence. The Core order endpoint currently remains closed: it returns 403 by default, and even an enabled flag returns 503 until order creation is implemented.
 
 ## Beta exit evidence
 

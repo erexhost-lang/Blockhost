@@ -21,10 +21,18 @@ from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.services.node_auth import agent_bearer
 
 
+def _node_address(node) -> str:
+    require_private = __import__("os").getenv("REQUIRE_PRIVATE_NODE_INGRESS", "false").lower() in {"1", "true", "yes"}
+    address = getattr(node, "wireguard_address", None)
+    if require_private and not address:
+        raise RuntimeError(f"Node {getattr(node, 'name', 'unknown')} has no registered WireGuard address")
+    return address or node.ip_address
+
+
 def agent_base_url(node=None, *, ip: str | None = None, port: int | None = None) -> str:
     settings = get_settings()
     scheme = (settings.agent_scheme or "http").strip().lower()
-    host = ip if ip is not None else node.ip_address
+    host = ip if ip is not None else _node_address(node)
     p = port if port is not None else node.agent_port
     return f"{scheme}://{host}:{p}"
 
@@ -51,6 +59,7 @@ def agent_get(node, path: str, *, timeout: float = 10.0, **kwargs: Any) -> httpx
         f"{agent_base_url(node)}{path}",
         headers=agent_headers(node),
         timeout=timeout,
+        trust_env=False,
         **agent_verify_kwargs(),
         **kwargs,
     )
@@ -61,6 +70,7 @@ def agent_post(node, path: str, *, timeout: float = 10.0, **kwargs: Any) -> http
         f"{agent_base_url(node)}{path}",
         headers=agent_headers(node),
         timeout=timeout,
+        trust_env=False,
         **agent_verify_kwargs(),
         **kwargs,
     )
@@ -70,7 +80,7 @@ def agent_ws_url(node, path: str) -> str:
     """Scheme-aware websocket base for agent WS endpoints."""
     settings = get_settings()
     scheme = "wss" if (settings.agent_scheme or "http").strip().lower() == "https" else "ws"
-    return f"{scheme}://{node.ip_address}:{node.agent_port}{path}"
+    return f"{scheme}://{_node_address(node)}:{node.agent_port}{path}"
 
 
 def dispatch_task(task_name: str, *args, **kwargs):

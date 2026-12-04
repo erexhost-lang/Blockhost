@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from sqlalchemy import select, update
 
@@ -36,7 +36,7 @@ def _suspend_owner_deployments_for_cap(db, owner_id, reason: str | None, setting
         DeploymentState,
         DomainStatus,
     )
-    from blockhost_backend.services.ingress import ingress_service
+    from blockhost_backend.services.ingress import IngressService, ingress_service
 
     running = db.execute(
         select(AppDeployment).where(
@@ -52,9 +52,9 @@ def _suspend_owner_deployments_for_cap(db, owner_id, reason: str | None, setting
         for dep in running:
             try:
                 if dep.node:
-                    stop_url = f"http://{dep.node.ip_address}:{dep.node.agent_port}/agent/deployments/{dep.id}/stop"
+                    stop_url = f"{agent_base_url(dep.node)}/agent/deployments/{dep.id}/stop"
                     try:
-                        with httpx.Client(timeout=10.0) as client:
+                        with httpx.Client(timeout=10.0, trust_env=False, **agent_verify_kwargs()) as client:
                             client.post(stop_url, headers=agent_headers(dep.node))
                     except Exception as stop_err:
                         logger.warning(
@@ -70,12 +70,16 @@ def _suspend_owner_deployments_for_cap(db, owner_id, reason: str | None, setting
                         CustomDomain.status == DomainStatus.active,
                     )
                 ).scalars().all()
-                for cd in active_domains:
+                domains = [cd.domain for cd in active_domains]
+                default_domain = IngressService.default_app_domain(str(dep.id), settings.public_app_base_domain)
+                if default_domain:
+                    domains.append(default_domain)
+                for domain in set(domains):
                     try:
-                        loop.run_until_complete(ingress_service.register_fallback_route(cd.domain))
+                        loop.run_until_complete(ingress_service.register_fallback_route(domain))
                     except Exception as route_err:
                         logger.warning(
-                            "[auto-sleeper] Fallback route registration failed for %s: %s", cd.domain, route_err
+                            "[auto-sleeper] Fallback route registration failed for %s: %s", domain, route_err
                         )
                 suspended += 1
                 logger.warning(
@@ -150,7 +154,7 @@ def _auto_sleeper_cycle() -> None:
             if not dep.node:
                 continue
             did = str(dep.id)
-            agent_url = f"http://{dep.node.ip_address}:{dep.node.agent_port}/agent/deployments/{did}/network-rx"
+            agent_url = f"{agent_base_url(dep.node)}/agent/deployments/{did}/network-rx"
 
             # Meter usage and enforce subscription allowances for each account.
             try:
@@ -165,7 +169,7 @@ def _auto_sleeper_cycle() -> None:
                 get_entitlements = lambda *a, **kw: {"auto_sleep_minutes": None}
 
             try:
-                with httpx.Client(timeout=5.0) as client:
+                with httpx.Client(timeout=5.0, trust_env=False, **agent_verify_kwargs()) as client:
                     resp = client.get(
                         agent_url,
                         headers=agent_headers(dep.node)
@@ -178,7 +182,10 @@ def _auto_sleeper_cycle() -> None:
                     # Pro/Enterprise never sleep (cold start prevention).
                     ent = get_entitlements(db, dep.owner_id)
                     auto_sleep_minutes = ent.get("auto_sleep_minutes")
-                    is_idle = dep.last_network_rx is not None and rx_bytes == dep.last_network_rx
+                    now = utcnow()
+                    has_activity = dep.last_network_rx is None or rx_bytes != dep.last_network_rx
+                    if dep.last_activity_at is None or has_activity:
+                        dep.last_activity_at = now
                     meter_deployment(db, dep, rx_bytes=rx_bytes, cycle_seconds=SLEEP_INTERVAL_SECONDS)
 
                     # Spend cap / Hobby allowance check (once per owner per cycle).
@@ -197,30 +204,52 @@ def _auto_sleeper_cycle() -> None:
                         db.commit()
                         continue
 
-                    if is_idle:
-                        # It's idle!
+                    last_activity = dep.last_activity_at
+                    if last_activity and last_activity.tzinfo is None:
+                        last_activity = last_activity.replace(tzinfo=timezone.utc)
+                    if last_activity and (now - last_activity) >= timedelta(minutes=max(0, int(auto_sleep_minutes))):
+                        # Atomically claim the suspension so overlapping worker
+                        # cycles cannot issue duplicate stop operations.
                         logger.info("[auto-sleeper] Suspending idle AppDeployment %s", did)
-
-                        # 1. Stop it on agent
-                        stop_url = f"http://{dep.node.ip_address}:{dep.node.agent_port}/agent/deployments/{did}/stop"
-                        client.post(stop_url, headers=agent_headers(dep.node))
-
-                        # 2. Update DB
-                        dep.state = DeploymentState.suspended
+                        claimed = db.execute(
+                            update(AppDeployment)
+                            .where(AppDeployment.id == dep.id, AppDeployment.state == DeploymentState.running)
+                            .values(state=DeploymentState.suspended)
+                        )
+                        db.commit()
+                        if not claimed.rowcount:
+                            continue
+                        stop_url = f"{agent_base_url(dep.node)}/agent/deployments/{did}/stop"
+                        try:
+                            client.post(stop_url, headers=agent_headers(dep.node)).raise_for_status()
+                        except Exception:
+                            db.execute(
+                                update(AppDeployment)
+                                .where(AppDeployment.id == dep.id, AppDeployment.state == DeploymentState.suspended)
+                                .values(state=DeploymentState.running, last_activity_at=utcnow())
+                            )
+                            db.commit()
+                            raise
 
                         # 3. Register fallback route for custom domains
-                        from blockhost_backend.services.ingress import ingress_service
+                        from blockhost_backend.services.ingress import IngressService, ingress_service
                         active_domains = db.execute(
                             select(CustomDomain).where(
                                 CustomDomain.deployment_id == dep.id,
                                 CustomDomain.status == DomainStatus.active
                             )
                         ).scalars().all()
+                        domains = [cd.domain for cd in active_domains]
+                        default_domain = IngressService.default_app_domain(
+                            str(dep.id), settings.public_app_base_domain
+                        )
+                        if default_domain:
+                            domains.append(default_domain)
 
                         # Since we are in a sync loop, we must run the async registration
                         loop = asyncio.new_event_loop()
-                        for cd in active_domains:
-                            loop.run_until_complete(ingress_service.register_fallback_route(cd.domain))
+                        for domain in set(domains):
+                            loop.run_until_complete(ingress_service.register_fallback_route(domain))
                         loop.close()
 
                     db.commit()

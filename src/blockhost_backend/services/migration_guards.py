@@ -153,7 +153,7 @@ def create_pre_deploy_database_snapshot(
     tag: str,
 ) -> str | None:
     """Trigger an atomic pre-deploy database snapshot before container cutover."""
-    from blockhost_backend.services.agent_client import agent_headers
+    from blockhost_backend.services.agent_client import agent_headers, agent_base_url, agent_verify_kwargs
     from blockhost_backend.api.databases_backups import _get_s3_prefix, _database_password
 
     node = db.get(Node, db_instance.node_id) if db_instance.node_id else None
@@ -165,7 +165,7 @@ def create_pre_deploy_database_snapshot(
     clean_tag = re.sub(r"[^a-zA-Z0-9_\-]", "", tag)[:40]
     s3_key = f"{_get_s3_prefix(db_instance.id)}{timestamp}_pre_deploy_{clean_tag}.backup"
 
-    agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_instance.id}/backup"
+    agent_url = f"{agent_base_url(node)}/agent/databases/{db_instance.id}/backup"
     payload = {
         "engine": db_instance.engine.value,
         "username": db_instance.db_username,
@@ -175,7 +175,7 @@ def create_pre_deploy_database_snapshot(
     }
 
     try:
-        with httpx.Client(timeout=120.0) as client:
+        with httpx.Client(timeout=120.0, trust_env=False, **agent_verify_kwargs()) as client:
             resp = client.post(agent_url, headers=agent_headers(node), json=payload)
             resp.raise_for_status()
             logger.info("Pre-deploy snapshot created for DB %s: %s", db_instance.id, s3_key)

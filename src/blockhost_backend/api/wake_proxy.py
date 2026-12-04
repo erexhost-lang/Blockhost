@@ -1,15 +1,15 @@
-import uuid
 import logging
+import asyncio
 from collections.abc import Callable
-from fastapi import APIRouter, Depends, Request, BackgroundTasks, HTTPException
-from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Request, HTTPException
+from fastapi.responses import Response
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
+import httpx
 
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import AppDeployment, CustomDomain, DeploymentState
-from blockhost_backend.services.provisioning import provision_resource
 from blockhost_backend.services.agent_client import dispatch_task
 from blockhost_backend.services.rate_limit import check_rate_limit, get_client_ip
 
@@ -31,64 +31,13 @@ def wake_rate_limit() -> Callable:
 
 router = APIRouter(dependencies=[Depends(wake_rate_limit())], prefix="/public/wake-proxy", tags=["WakeProxy"])
 
-WAKE_HTML = """
-<!DOCTYPE html>
-<html>
-<head>
-    <title>Waking Up...</title>
-    <meta http-equiv="refresh" content="5">
-    <style>
-        body {
-            font-family: system-ui, -apple-system, sans-serif;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background-color: #f3f4f6;
-            color: #1f2937;
-        }
-        .container {
-            text-align: center;
-            padding: 2rem;
-            background: white;
-            border-radius: 8px;
-            box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);
-        }
-        .spinner {
-            border: 4px solid #f3f3f3;
-            border-top: 4px solid #3b82f6;
-            border-radius: 50%;
-            width: 40px;
-            height: 40px;
-            animation: spin 1s linear infinite;
-            margin: 0 auto 1rem auto;
-        }
-        @keyframes spin {
-            0% { transform: rotate(0deg); }
-            100% { transform: rotate(360deg); }
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="spinner"></div>
-        <h2>Waking up application...</h2>
-        <p>This deployment was suspended due to inactivity to save resources.</p>
-        <p>It is currently booting up and will be ready in a few seconds. This page will auto-refresh.</p>
-    </div>
-</body>
-</html>
-"""
-
-@router.get("/{domain}")
+@router.api_route("/{domain}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def wake_proxy_handler(
     domain: str,
     request: Request,
-    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
-    """Fallback proxy route hit by Caddy when a deployment is suspended."""
+    """Wake a suspended app once, then forward the original HTTP request."""
     logger.info("Wake proxy accessed for domain: %s", domain)
     
     deployment = None
@@ -123,11 +72,78 @@ async def wake_proxy_handler(
         raise HTTPException(status_code=404, detail="Domain not found or not linked to a deployment")
         
     if deployment.state == DeploymentState.suspended:
-        logger.info("Triggering wake for suspended deployment %s", deployment.id)
-        # 2. Trigger provision_resource in background
-        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(deployment.id))
-        
-    # If it's already building or running, we still return the waiting page
-    # until Caddy updates the route.
-    return HTMLResponse(content=WAKE_HTML, status_code=503)
+        # Compare-and-set is the single-flight gate across API workers.
+        claimed = db.execute(
+            update(AppDeployment)
+            .where(
+                AppDeployment.id == deployment.id,
+                AppDeployment.state == DeploymentState.suspended,
+            )
+            .values(state=DeploymentState.building)
+        )
+        db.commit()
+        if claimed.rowcount:
+            task = dispatch_task(
+                "blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(deployment.id)
+            )
+            if task is None:
+                db.execute(
+                    update(AppDeployment)
+                    .where(AppDeployment.id == deployment.id, AppDeployment.state == DeploymentState.building)
+                    .values(state=DeploymentState.suspended)
+                )
+                db.commit()
+                raise HTTPException(status_code=503, detail="App wake could not be queued; retry shortly.", headers={"Retry-After": "3"})
+
+    # Caddy records the incoming URI before rewriting to this endpoint. The
+    # original HTTP method and body are preserved by reverse_proxy.
+    original_uri = request.headers.get("x-blockhost-original-uri", "/")
+    if not original_uri.startswith("/") or original_uri.startswith("//"):
+        original_uri = "/"
+
+    deadline = asyncio.get_running_loop().time() + 10.0
+    while asyncio.get_running_loop().time() < deadline:
+        db.refresh(deployment)
+        if deployment.state == DeploymentState.running and deployment.node and deployment.host_port:
+            break
+        if deployment.state in (DeploymentState.error, DeploymentState.stopped, DeploymentState.quota_exceeded):
+            break
+        await asyncio.sleep(0.25)
+
+    db.refresh(deployment)
+    if deployment.state != DeploymentState.running or not deployment.node or not deployment.host_port:
+        return Response(
+            content="Application is starting. Retry the original request shortly.",
+            status_code=503,
+            headers={"Retry-After": "3", "Cache-Control": "no-store"},
+        )
+
+    upstream_host = deployment.node_ip
+    if not upstream_host:
+        raise HTTPException(status_code=503, detail="App node has no registered private ingress address")
+    upstream = f"http://{upstream_host}:{deployment.host_port}{original_uri}"
+    forward_headers = {
+        key: value for key, value in request.headers.items()
+        if key.lower() not in {"host", "connection", "content-length", "transfer-encoding", "x-blockhost-original-uri"}
+    }
+    forward_headers["host"] = domain
+    try:
+        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
+            upstream_request = client.build_request(
+                request.method, upstream, headers=forward_headers, content=request.stream()
+            )
+            upstream_response = await client.send(upstream_request)
+            body = await upstream_response.aread()
+            response_headers = {
+                key: value for key, value in upstream_response.headers.items()
+                if key.lower() not in {"connection", "transfer-encoding", "content-length", "keep-alive"}
+            }
+            return Response(body, status_code=upstream_response.status_code, headers=response_headers)
+    except httpx.HTTPError as exc:
+        logger.warning("Wake proxy could not reach deployment %s: %s", deployment.id, exc)
+        return Response(
+            content="Application is starting. Retry the original request shortly.",
+            status_code=503,
+            headers={"Retry-After": "3", "Cache-Control": "no-store"},
+        )
 

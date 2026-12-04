@@ -5,12 +5,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from blockhost_backend.api.databases import _database_create_response, _build_connection_url
+from blockhost_backend.api.databases import DatabaseOut, _build_connection_url
 from blockhost_backend.database.schema import DatabaseEngine, DeploymentState
 from blockhost_backend.runtime.docker_runtime import DockerRuntime
 
 
-def test_database_create_response_contains_generated_credentials():
+def test_database_response_does_not_expose_credentials():
     now = datetime.now(timezone.utc)
     instance = SimpleNamespace(
         id=uuid.uuid4(),
@@ -31,11 +31,11 @@ def test_database_create_response_contains_generated_credentials():
         updated_at=now,
     )
 
-    result = _database_create_response(instance, "one-time-password", "postgresql://db-test.internal/test_db")
+    result = DatabaseOut.model_validate(instance).model_dump()
 
-    assert result.db_password == "one-time-password"
-    assert result.connection_url == "postgresql://db-test.internal/test_db"
-    assert result.id == instance.id
+    assert str(result["id"]) == str(instance.id)
+    assert "db_password" not in result
+    assert "connection_url" not in result
 
 
 def test_database_container_gets_only_initialization_capabilities():
@@ -136,4 +136,17 @@ def test_build_connection_url_formats_redis_and_sql_correctly():
         db_name="mydb",
     )
     assert pg_url == "postgresql://myuser:mypassword@db-postgres.internal:5432/mydb"
+
+    escaped_url = _build_connection_url(
+        engine=DatabaseEngine.postgresql,
+        username="owner@team",
+        password="p@ss:word/with?symbols",
+        hostname="db-postgres.internal",
+        port=5432,
+        db_name="app data",
+    )
+    assert escaped_url == (
+        "postgresql://owner%40team:p%40ss%3Aword%2Fwith%3Fsymbols@"
+        "db-postgres.internal:5432/app%20data"
+    )
 

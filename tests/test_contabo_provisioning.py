@@ -1,6 +1,7 @@
 """Tests for merged Contabo Cloud VPS client, SSH bootstrapper, and billing reinstall lifecycle."""
 
 import hashlib
+import base64
 import io
 import tarfile
 import uuid
@@ -35,6 +36,7 @@ from blockhost_backend.services.vps_bootstrapper import (
     provision_and_bootstrap_vps,
     render_vps_bootstrap_command,
     ssh_bootstrap_node,
+    validate_ssh_public_key,
 )
 
 
@@ -171,6 +173,12 @@ def test_render_bootstrap_command_and_pack_agent():
         script_path="/tmp/install_user_vps.sh",
     )
     assert cmd == "bash /tmp/install_user_vps.sh --token bh_node_abcdef123456 --control-plane-url https://api.blockhost.io"
+    keyed_cmd = render_vps_bootstrap_command(
+        token="bh_node_abcdef123456",
+        control_plane_url="https://api.blockhost.io",
+        ssh_public_key_path="/tmp/blockhost_customer_ssh.pub",
+    )
+    assert keyed_cmd.endswith("--customer-ssh-public-key-file /tmp/blockhost_customer_ssh.pub")
 
     # Test packing agent payload
     tar_bytes = pack_agent_payload()
@@ -180,6 +188,14 @@ def test_render_bootstrap_command_and_pack_agent():
         names = tar.getnames()
         assert any("agent.py" in n for n in names)
         assert not any("__pycache__" in n for n in names)
+
+
+def test_ssh_public_key_validation_checks_encoded_key_type():
+    encoded = base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519" + b"\x02" * 32).decode("ascii")
+    line = f"ssh-ed25519 {encoded} laptop"
+    assert validate_ssh_public_key(line) == f"ssh-ed25519 {encoded} laptop"
+    with pytest.raises(ValueError):
+        validate_ssh_public_key("ssh-rsa " + encoded)
 
 
 def test_ssh_bootstrap_node_with_mock_paramiko(tmp_path):
@@ -266,6 +282,10 @@ def test_provision_and_bootstrap_vps_workflow(mock_db: Session):
             poll_interval=0.01,
             max_wait_seconds=1.0,
             control_plane_url="https://api.blockhost.io",
+            customer_ssh_public_key=(
+                "ssh-ed25519 "
+                + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519" + b"\x01" * 32).decode("ascii")
+            ),
         )
 
         assert res["status"] == "bootstrapped"
@@ -280,6 +300,8 @@ def test_provision_and_bootstrap_vps_workflow(mock_db: Session):
         assert node.ip_address == "198.51.100.99"
         assert node.public_ipv4 == "198.51.100.99"
         assert node.registration_token_hash is not None
+        assert node.ssh_public_key.startswith("ssh-ed25519 ")
+        assert mock_ssh_boot.call_args.kwargs["customer_ssh_public_key"] == node.ssh_public_key
 
         # Verify token hash matches
         token_hash = hashlib.sha256(res["registration_token"].encode("utf-8")).hexdigest()

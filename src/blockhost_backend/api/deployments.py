@@ -2,6 +2,7 @@
 PaaS Deployments API.
 """
 import logging
+import json
 import os
 import re
 import tempfile
@@ -15,7 +16,8 @@ from pathlib import PurePosixPath
 from typing import List, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query, WebSocket, WebSocketDisconnect, Request, File, UploadFile
-from pydantic import BaseModel, Field, computed_field, model_validator
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -36,7 +38,7 @@ except ImportError:
     from blockhost_backend.services.plan_limits import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.provisioning import provision_resource
-from blockhost_backend.services.agent_client import agent_headers, agent_post
+from blockhost_backend.services.agent_client import agent_headers, agent_post, agent_base_url, agent_verify_kwargs
 from blockhost_backend.services.node_auth import agent_bearer
 from blockhost_backend.services.agent_client import agent_ws_url as agent_ws_url_for
 from blockhost_backend.services.agent_client import dispatch_task
@@ -102,6 +104,7 @@ class CreateDeploymentRequest(BaseModel):
     internal_port: int | None = Field(None, ge=1, le=65535)
     ram_limit_mb: int = Field(..., ge=128)
     cpu_limit: float = Field(0.5, ge=0.1)
+    storage_limit_mb: int = Field(5120, ge=64)
     
     build_command: str | None = None
     start_command: str | None = None
@@ -111,6 +114,24 @@ class CreateDeploymentRequest(BaseModel):
     health_check_path: str | None = None
     startup_timeout_seconds: int = 120
     project_id: uuid.UUID | None = None
+    persistent_storage: bool = False
+    env_vars: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("env_vars")
+    @classmethod
+    def validate_initial_env(cls, values: Dict[str, str]) -> Dict[str, str]:
+        if len(values) > 100:
+            raise ValueError("At most 100 environment variables are allowed")
+        total_bytes = 0
+        for key, value in values.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise ValueError(f"Invalid environment variable name: {key}")
+            if len(value) > 16384:
+                raise ValueError(f"Environment variable {key} exceeds 16 KB")
+            total_bytes += len(key.encode()) + len(value.encode())
+        if total_bytes > 262144:
+            raise ValueError("Combined environment variables exceed 256 KB")
+        return values
 
     @model_validator(mode="after")
     def normalize_source(self) -> "CreateDeploymentRequest":
@@ -124,6 +145,9 @@ class CreateDeploymentRequest(BaseModel):
 
 
 class DeploymentSettingsUpdate(BaseModel):
+    deployment_kind: DeploymentKind | None = None
+    persistent_storage: bool | None = None
+    storage_limit_mb: int | None = Field(None, ge=64, le=1048576)
     build_command: str | None = Field(None, max_length=255)
     start_command: str | None = Field(None, max_length=255)
     install_command: str | None = Field(None, max_length=255)
@@ -152,6 +176,7 @@ class DeploymentOut(BaseModel):
     ram_limit_mb: int
     cpu_limit: float
     storage_limit_mb: int = 5120
+    persistent_storage: bool = False
     state: str
     build_progress: str | None = None
     health_status: str = "unknown"
@@ -262,13 +287,24 @@ _SECRET_PATTERNS = re.compile(
 )
 
 def _mask_value(key: str, value: str) -> str:
-    """Mask sensitive env var values unless they look safe."""
-    if _SECRET_PATTERNS.search(key):
+    """Mask values that look like credentials, including connection URLs."""
+    lowered = key.lower()
+    contains_url_credentials = "://" in value and "@" in value.split("://", 1)[-1]
+    if _SECRET_PATTERNS.search(key) or lowered.endswith(("_url", "_uri")) or contains_url_credentials:
         if len(value) <= 4:
             return "****"
         return value[:2] + "*" * (len(value) - 4) + value[-2:]
     # Show non-secret values in full
     return value
+
+
+def _redact_log_text(text: str, env_vars: dict | None) -> str:
+    """Remove configured secret values from logs returned through the API."""
+    result = str(text)
+    for key, value in (env_vars or {}).items():
+        if value and len(str(value)) >= 4 and (_SECRET_PATTERNS.search(str(key)) or str(key).lower().endswith(("_url", "_uri"))):
+            result = result.replace(str(value), "[REDACTED]")
+    return result
 
 def _get_deployment(db: Session, deployment_id: uuid.UUID, user: User) -> AppDeployment:
     dep = db.get(AppDeployment, deployment_id)
@@ -494,6 +530,40 @@ def resolve_deployment_target(
     return best_node
 
 
+def existing_project_node(db: Session, project_id: uuid.UUID) -> Node | None:
+    """Return the single node already backing a project's apps or databases."""
+    app_node_ids = db.execute(
+        select(AppDeployment.node_id).where(
+            AppDeployment.project_id == project_id,
+            AppDeployment.node_id.is_not(None),
+            AppDeployment.state.notin_([DeploymentState.stopped, DeploymentState.error]),
+        )
+    ).scalars().all()
+    db_node_ids = db.execute(
+        select(DatabaseInstance.node_id).where(
+            DatabaseInstance.project_id == project_id,
+            DatabaseInstance.node_id.is_not(None),
+            DatabaseInstance.state.notin_([DeploymentState.stopped, DeploymentState.error]),
+        )
+    ).scalars().all()
+    node_ids = set(app_node_ids + db_node_ids)
+    if len(node_ids) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail="This project already has resources on multiple nodes. Move them to one node before attaching more resources.",
+        )
+    return db.get(Node, next(iter(node_ids))) if node_ids else None
+
+
+def ensure_node_capacity(node: Node, requested_ram_mb: int) -> None:
+    status_value = str(getattr(node.status, "value", node.status)).lower()
+    if status_value not in ("online", "node_state.online"):
+        raise HTTPException(status_code=409, detail="The project's assigned node is unavailable.")
+    total_ram = node.total_ram_mb if node.total_ram_mb > 0 else 8192
+    if node.allocated_ram_mb + requested_ram_mb > total_ram - 512:
+        raise HTTPException(status_code=409, detail="The project's assigned node has insufficient capacity for this resource.")
+
+
 @router.post("", response_model=DeploymentOut, status_code=status.HTTP_201_CREATED)
 def create_deployment(
     payload: CreateDeploymentRequest,
@@ -532,6 +602,14 @@ def create_deployment(
                 status_code=402,
                 detail=f"Your plan allows up to {max_cpu} vCPU per app (requested {payload.cpu_limit}). Upgrade to Pro for 2 vCPU.",
             )
+        max_storage = int(ent.get("max_storage_mb_per_app", 5120))
+        if payload.deployment_kind == DeploymentKind.studio_web and payload.storage_limit_mb > max_storage and max_storage >= 64:
+            payload.storage_limit_mb = max_storage
+        elif payload.storage_limit_mb > max_storage:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_storage} MB storage per app (requested {payload.storage_limit_mb}).",
+            )
         cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
         if cap_reason:
             raise HTTPException(status_code=402, detail=cap_reason)
@@ -542,6 +620,11 @@ def create_deployment(
         )
 
     node = resolve_deployment_target(user, payload.ram_limit_mb, db)
+    if payload.project_id:
+        colocated = existing_project_node(db, payload.project_id)
+        if colocated:
+            ensure_node_capacity(colocated, payload.ram_limit_mb)
+            node = colocated
     node.allocated_ram_mb += payload.ram_limit_mb
     is_auto_sleep = getattr(node, "_auto_sleep", False) or (getattr(user, "plan", "") == "SANDBOX")
 
@@ -575,6 +658,10 @@ def create_deployment(
         if not port: port = 8000
     elif payload.deployment_kind == DeploymentKind.static_site:
         if not port: port = 80
+    elif payload.deployment_kind == DeploymentKind.studio_web:
+        # Fixed, platform-managed build/runtime; don't accept caller shell commands.
+        build_cmd = install_cmd = start_cmd = None
+        if not port: port = 8000
         
     if not port:
         port = 8080 # default fallback
@@ -591,8 +678,10 @@ def create_deployment(
         internal_port=port,
         ram_limit_mb=payload.ram_limit_mb,
         cpu_limit=payload.cpu_limit,
+        storage_limit_mb=payload.storage_limit_mb,
         state=DeploymentState.created,
         volume_path=f"/opt/blockhost/agent_storage/deployments/{dep_id}",
+        volume_mount_path="/data" if payload.persistent_storage else None,
         github_repo_url=payload.github_repo_url,
         github_branch=payload.github_branch,
         build_command=build_cmd,
@@ -602,7 +691,7 @@ def create_deployment(
         runtime_version=payload.runtime_version,
         health_check_path=payload.health_check_path,
         startup_timeout_seconds=payload.startup_timeout_seconds,
-        env_vars={},
+        env_vars=payload.env_vars,
         auto_sleep=is_auto_sleep,
         deploy_webhook_token=uuid.uuid4().hex
     )
@@ -770,8 +859,18 @@ def update_deployment_settings(
     dep = _get_deployment(db, deployment_id, user)
     if dep.state == DeploymentState.building:
         raise HTTPException(status_code=409, detail="Wait for the current deployment to finish before changing settings")
+    if payload.storage_limit_mb is not None and get_settings().require_billing_for_apps:
+        ent = get_entitlements(db, user.id)
+        max_storage = int(ent.get("max_storage_mb_per_app", 5120))
+        if (dep.deployment_kind == DeploymentKind.studio_web or payload.deployment_kind == DeploymentKind.studio_web) and payload.storage_limit_mb > max_storage and max_storage >= 64:
+            payload.storage_limit_mb = max_storage
+        elif payload.storage_limit_mb > max_storage:
+            raise HTTPException(status_code=402, detail=f"Your plan allows up to {max_storage} MB storage per app")
     for field in payload.model_fields_set:
-        setattr(dep, field, getattr(payload, field))
+        if field == "persistent_storage":
+            dep.volume_mount_path = "/data" if payload.persistent_storage else None
+        else:
+            setattr(dep, field, getattr(payload, field))
     db.commit()
     db.refresh(dep)
     return dep
@@ -842,8 +941,8 @@ def stop_deployment(
         try:
             node = db.get(Node, dep.node_id)
             if node and node.ip_address:
-                agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
-                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
+                agent_url = f"{agent_base_url(node)}/agent/deployments/{dep.id}/stop"
+                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0, trust_env=False, **agent_verify_kwargs())
         except Exception as e:
             logger.error("Failed to stop deployment %s: %s", dep.id, e)
     # Unregister default app domain route from Caddy
@@ -1031,18 +1130,41 @@ def get_revisions(
 @router.get("/{deployment_id}/env")
 def get_env_vars(
     deployment_id: uuid.UUID,
-    reveal: bool = Query(False, description="Set to true to show unmasked values"),
-    decrypt: bool = Query(False, description="Backward-compatible alias for reveal"),
+    request: Request,
+    reveal: bool = Query(False, description="Explicitly reveal values; audited"),
+    decrypt: bool = Query(False, description="Backward-compatible explicit reveal; audited"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     dep = _get_deployment(db, deployment_id, user)
     env = dep.env_vars or {}
     if reveal or decrypt:
-        return {"env_vars": env}
-    # Mask sensitive values
+        record_audit(
+            db, actor=user, action="deployment.env.reveal", resource_type="app_deployment",
+            resource_id=str(dep.id), meta={"keys": sorted(env.keys()), "via": "legacy_get"}, request=request,
+        )
+        db.commit()
+        return JSONResponse({"env_vars": env}, headers={"Cache-Control": "no-store"})
+    # Ordinary reads never disclose environment values.
     masked = {k: _mask_value(k, v) for k, v in env.items()}
-    return {"env_vars": masked}
+    return JSONResponse({"env_vars": masked}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/{deployment_id}/env/reveal")
+def reveal_env_vars(
+    deployment_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Explicit owner-initiated reveal, recorded in the security audit trail."""
+    dep = _get_deployment(db, deployment_id, user)
+    record_audit(
+        db, actor=user, action="deployment.env.reveal", resource_type="app_deployment",
+        resource_id=str(dep.id), meta={"keys": sorted((dep.env_vars or {}).keys())}, request=request,
+    )
+    db.commit()
+    return JSONResponse({"env_vars": dep.env_vars or {}}, headers={"Cache-Control": "no-store"})
 
 @router.put("/{deployment_id}/env")
 def update_env_vars(
@@ -1081,7 +1203,50 @@ def update_env_vars(
     else:
         db.commit()
     
-    return {"env_vars": env_vars, "redeploying": dep.state == DeploymentState.building}
+    return {
+        "keys": sorted(env_vars),
+        "env_vars": {key: _mask_value(key, value) for key, value in env_vars.items()},
+        "redeploying": dep.state == DeploymentState.building,
+    }
+
+
+@router.patch("/{deployment_id}/env")
+def merge_env_vars(
+    deployment_id: uuid.UUID,
+    env_vars: Dict[str, str],
+    background_tasks: BackgroundTasks,
+    redeploy: bool = False,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Merge selected environment keys without reading existing secret values."""
+    if len(env_vars) > 100 or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) for k in env_vars):
+        raise HTTPException(status_code=400, detail="Invalid environment variable set")
+    if any(not isinstance(v, str) or len(v) > 16384 for v in env_vars.values()):
+        raise HTTPException(status_code=400, detail="Environment variable value exceeds 16 KB")
+    dep = _get_deployment(db, deployment_id, user)
+    if get_settings().require_billing_for_apps:
+        cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
+        if cap_reason:
+            raise HTTPException(status_code=402, detail=cap_reason)
+    merged = {**(dep.env_vars or {}), **env_vars}
+    if sum(len(k.encode()) + len(v.encode()) for k, v in merged.items()) > 262144:
+        raise HTTPException(status_code=400, detail="Combined environment variables exceed 256 KB")
+    changed = merged != (dep.env_vars or {})
+    dep.env_vars = merged
+    if redeploy and changed and dep.state == DeploymentState.running and dep.node_id:
+        dep.state = DeploymentState.building
+        _deactivate_old_revisions(db, dep.id)
+        db.add(DeploymentRevision(
+            deployment_id=dep.id, image_tag=dep.docker_image,
+            status=DeploymentState.building, is_active=True,
+            trigger=RevisionTrigger.env_change, env_snapshot=dict(merged),
+        ))
+        db.commit()
+        dispatch_task("blockhost_backend.worker.tasks.provision_resource", "app_deployment", str(dep.id))
+    else:
+        db.commit()
+    return {"keys": sorted(merged), "env_vars": {key: _mask_value(key, value) for key, value in merged.items()}, "redeploying": dep.state == DeploymentState.building}
 
 @router.delete("/{deployment_id}/env/{key}")
 def delete_env_var(
@@ -1173,15 +1338,15 @@ def get_deployment_logs(
 
     try:
         settings = get_settings()
-        agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/logs?type={type}&tail={tail}"
-        response = httpx.get(agent_url, headers=agent_headers(node), timeout=5.0)
+        agent_url = f"{agent_base_url(node)}/agent/deployments/{dep.id}/logs?type={type}&tail={tail}"
+        response = httpx.get(agent_url, headers=agent_headers(node), timeout=5.0, trust_env=False, **agent_verify_kwargs())
         response.raise_for_status()
         data = response.json()
         # Normalize response format
         if isinstance(data, dict) and isinstance(data.get("lines"), list):
-            return {"lines": [str(line) for line in data["lines"]], "type": "runtime"}
+            return {"lines": [_redact_log_text(line, dep.env_vars) for line in data["lines"]], "type": "runtime"}
         if isinstance(data, list):
-            return {"lines": [str(line) for line in data], "type": "runtime"}
+            return {"lines": [_redact_log_text(line, dep.env_vars) for line in data], "type": "runtime"}
         return {"lines": [], "type": "runtime"}
     except Exception as e:
         logger.warning("Failed to fetch logs for deployment %s: %s", dep.id, e)
@@ -1232,7 +1397,17 @@ async def ws_deployment_logs_proxy(
             async def forward_from_agent():
                 try:
                     async for message in agent_ws:
-                        await websocket.send_text(message)
+                        try:
+                            payload = json.loads(message)
+                            for field in ("line", "logs"):
+                                value = payload.get(field) if isinstance(payload, dict) else None
+                                if isinstance(value, str):
+                                    payload[field] = _redact_log_text(value, dep.env_vars)
+                                elif isinstance(value, list):
+                                    payload[field] = [_redact_log_text(line, dep.env_vars) for line in value]
+                            await websocket.send_json(payload)
+                        except (ValueError, TypeError):
+                            await websocket.send_text(_redact_log_text(message, dep.env_vars))
                 except websockets.ConnectionClosed:
                     pass
                 except Exception as e:
@@ -1279,8 +1454,8 @@ def get_metrics(
         return {"running": False}
     try:
         settings = get_settings()
-        agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/metrics"
-        response = httpx.get(agent_url, headers=agent_headers(node), timeout=5.0)
+        agent_url = f"{agent_base_url(node)}/agent/deployments/{dep.id}/metrics"
+        response = httpx.get(agent_url, headers=agent_headers(node), timeout=5.0, trust_env=False, **agent_verify_kwargs())
         response.raise_for_status()
         return response.json()
     except Exception as e:
@@ -1380,4 +1555,5 @@ legacy_router.add_api_route("/{deployment_id}/stop", stop_deployment, methods=["
 legacy_router.add_api_route("/{deployment_id}/logs", get_deployment_logs, methods=["GET"])
 legacy_router.add_api_route("/{deployment_id}/env", get_env_vars, methods=["GET"])
 legacy_router.add_api_route("/{deployment_id}/env", update_env_vars, methods=["PUT"])
+legacy_router.add_api_route("/{deployment_id}/env/reveal", reveal_env_vars, methods=["POST"])
 legacy_router.add_api_route("/{deployment_id}/env/{key}", delete_env_var, methods=["DELETE"])

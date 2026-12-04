@@ -276,6 +276,7 @@ class DeploymentKind(str, enum.Enum):
     nextjs = "nextjs"
     fastapi = "fastapi"
     static_site = "static_site"
+    studio_web = "studio_web"
     xania = "xania"
 
 class SourceType(str, enum.Enum):
@@ -886,6 +887,10 @@ class Node(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     ip_address: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Assigned by the operator's WireGuard control plane. Private routing is
+    # opt-in until every node and ingress endpoint has joined the overlay.
+    wireguard_address: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    wireguard_public_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     agent_port: Mapped[int] = mapped_column(Integer, nullable=False, default=9000)
 
     node_type: Mapped[NodeType] = mapped_column(
@@ -906,6 +911,9 @@ class Node(Base):
 
     provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
     provider_instance_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    # Customer supplied public key used by VPS bootstrap; the matching private
+    # key remains with the customer. It is public material but owner-scoped.
+    ssh_public_key: Mapped[str | None] = mapped_column(String(2048), nullable=True)
 
     total_ram_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     allocated_ram_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
@@ -964,13 +972,14 @@ class AppDeployment(Base):
 
     env_vars: Mapped[dict] = mapped_column(EncryptedJSON, nullable=False, default=dict)
     volume_path: Mapped[str] = mapped_column(String(1024), nullable=False)
-    volume_mount_path: Mapped[str] = mapped_column(String(512), nullable=False, default="/data")
+    volume_mount_path: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
     container_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     ram_limit_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=512)
     cpu_limit: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     storage_limit_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=5120)
     last_network_rx: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     auto_sleep: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
 
     deploy_webhook_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -1005,8 +1014,68 @@ class AppDeployment(Base):
     @property
     def node_ip(self) -> str | None:
         if self.node:
-            return self.node.ip_address
+            if os.getenv("REQUIRE_PRIVATE_NODE_INGRESS", "false").lower() in {"1", "true", "yes"}:
+                return self.node.wireguard_address
+            return self.node.wireguard_address or self.node.ip_address
         return None
+
+    @property
+    def persistent_storage(self) -> bool:
+        return bool(self.volume_mount_path)
+
+
+class CustomerVpsInstance(Base):
+    """Core-owned lifecycle record imported from the legacy VPS service."""
+    __tablename__ = "customer_vps_instances"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    legacy_instance_id: Mapped[uuid.UUID] = mapped_column(Uuid, unique=True, index=True, nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), index=True, nullable=False)
+    plan_sku: Mapped[str] = mapped_column(String(40), nullable=False)
+    region: Mapped[str] = mapped_column(String(20), nullable=False, default="EU")
+    provider_instance_id: Mapped[str | None] = mapped_column(String(40), unique=True, nullable=True, index=True)
+    ipv4: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    ipv6: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    hostname: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    ssh_public_key: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), index=True, nullable=False)
+    status_detail: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    suspend_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    provider_details: Mapped[dict] = mapped_column(EncryptedJSON, nullable=False, default=dict)
+    # The legacy value is already encrypted. It is re-encrypted by this field
+    # on import, and remains opaque to Core's lifecycle code.
+    legacy_bootstrap_secret_ciphertext: Mapped[str | None] = mapped_column(EncryptedString(4096), nullable=True)
+    agent_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    agent_metrics: Mapped[dict] = mapped_column(EncryptedJSON, nullable=False, default=dict)
+    billing_subscription_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    billing_customer_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CustomerVpsDeploymentReference(Base):
+    """Legacy Compose/image deployments retained for compatibility, not auto-converted."""
+    __tablename__ = "customer_vps_deployment_references"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    vps_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("customer_vps_instances.id", ondelete="CASCADE"), index=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    source_ref: Mapped[str | None] = mapped_column(EncryptedString(4096), nullable=True)
+    domain: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CustomerVpsEvent(Base):
+    __tablename__ = "customer_vps_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    vps_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("customer_vps_instances.id", ondelete="CASCADE"), index=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(60), nullable=False)
+    payload: Mapped[dict] = mapped_column(EncryptedJSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 class CustomDomain(Base):
     __tablename__ = "custom_domains"

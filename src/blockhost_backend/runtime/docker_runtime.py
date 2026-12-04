@@ -135,6 +135,7 @@ class DockerRuntime:
         storage_limit_mb: int = 5120,
         project_id: str | None = None,
         health_check_path: str | None = None,
+        startup_timeout_seconds: int = 120,
         command: list[str] | str | None = None,
         network_aliases: list[str] | None = None,
         is_database: bool = False,
@@ -171,7 +172,15 @@ class DockerRuntime:
         logger.info("Starting container %s (image=%s, port=%d)", container_name, docker_image, internal_port)
 
         import os
-        bind_address = os.environ.get("AGENT_BIND_IP", "127.0.0.1")
+        bind_address = os.environ.get("AGENT_BIND_IP", "127.0.0.1").strip() or "127.0.0.1"
+        if os.environ.get("REQUIRE_PRIVATE_NODE_INGRESS", "false").lower() in {"1", "true", "yes"}:
+            import ipaddress
+            try:
+                parsed_bind = ipaddress.ip_address(bind_address)
+            except ValueError as exc:
+                raise RuntimeError("AGENT_BIND_IP must be the node's WireGuard interface address") from exc
+            if parsed_bind.is_unspecified or parsed_bind.is_loopback or parsed_bind.is_link_local or not parsed_bind.is_private:
+                raise RuntimeError("App ports must bind to a private WireGuard interface address")
         
         network_name = None
         if project_id:
@@ -260,7 +269,8 @@ class DockerRuntime:
 
         # Databases are not marked provisioned until their engine answers its
         # health probe; HTTP apps retain the short process-start check here.
-        deadline = time.time() + (60.0 if is_database and run_kwargs.get("healthcheck") else 2.0)
+        readiness_timeout = 60.0 if is_database and run_kwargs.get("healthcheck") else 2.0
+        deadline = time.time() + readiness_timeout
         while True:
             container.reload()
             if container.status != "running":
@@ -282,7 +292,10 @@ class DockerRuntime:
             raise RuntimeError(f"Container failed readiness (state={container.status}, health={health}): {logs}")
 
         if health_check_path and host_port:
-            self._wait_for_http_health(container, bind_address, host_port, health_check_path)
+            self._wait_for_http_health(
+                container, bind_address, host_port, health_check_path,
+                timeout_seconds=max(10, min(int(startup_timeout_seconds), 900)),
+            )
 
         # Remove old containers after new one is confirmed running (unless deferred for blue/green zero-downtime cutover)
         if cleanup_old:
@@ -748,6 +761,60 @@ class DockerRuntime:
                     ]),
                     encoding="utf-8",
                 )
+            return
+
+        if kind == "studio_web":
+            # Studio apps receive a Node HTTP server and SQLite runtime. The
+            # workspace-local SQLite file is excluded by the Studio bundler;
+            # this container opens only the persistent /data mount.
+            port = int(internal_port or 8000)
+            server_source = r'''import express from "express";
+import Database from "better-sqlite3";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const app = express();
+const port = Number(process.env.PORT || 8000);
+const dbPath = process.env.BLOCKHOST_SQLITE_PATH || "/data/db.sqlite3";
+const db = new Database(dbPath);
+db.pragma("journal_mode = WAL");
+app.use(express.json({limit:"1mb"}));
+const routesRoot = path.resolve("server/routes");
+function expressPath(file) {
+  let rel = path.relative(routesRoot, file).replace(/\\/g, "/").replace(/\.(mjs|js)$/, "");
+  rel = rel.replace(/(^|\/)index$/, "").replace(/\[\.\.\.([\w]+)\]/g, "*$1").replace(/\[([\w]+)\]/g, ":$1");
+  return "/" + rel.replace(/^\/+|\/+$/g, "");
+}
+if (fs.existsSync(routesRoot)) {
+  for (const file of fs.readdirSync(routesRoot, {recursive:true}).filter(x => /\.(mjs|js)$/.test(x))) {
+    const abs = path.resolve(routesRoot, file);
+    if (!abs.startsWith(routesRoot + path.sep)) continue;
+    const mod = await import(pathToFileURL(abs));
+    const route = expressPath(abs);
+    for (const method of ["get","post","put","patch","delete"]) {
+      const handler = mod[method] || (method === "get" ? mod.default : undefined);
+      if (typeof handler === "function") app[method](route, (req,res) => Promise.resolve(handler(req,res,db)).catch(err => { console.error("Studio route failed", err?.message); if (!res.headersSent) res.status(500).json({error:"Request failed"}); }));
+    }
+  }
+}
+app.use(express.static("dist"));
+app.get("*", (_req,res) => res.sendFile(path.resolve("dist/index.html")));
+app.listen(port, "0.0.0.0");
+'''
+            (build_dir / "blockhost-studio-server.mjs").write_text(server_source, encoding="utf-8")
+            dockerfile.write_text("\n".join([
+                "FROM node:20-bookworm-slim",
+                "RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*",
+                "WORKDIR /app",
+                "COPY . .",
+                "RUN npm install && npm install --no-save express@4 better-sqlite3",
+                "RUN npm run build",
+                "ENV PORT=" + str(port),
+                "ENV BLOCKHOST_SQLITE_PATH=/data/db.sqlite3",
+                "EXPOSE " + str(port),
+                "CMD [\"node\", \"blockhost-studio-server.mjs\"]",
+                "",
+            ]), encoding="utf-8")
             return
 
         raise ValueError(f"Unsupported managed build framework: {kind}")

@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from blockhost_backend.api.deps import get_current_user, api_rate_limit
+from blockhost_backend.api.deployments import resolve_deployment_target, existing_project_node, ensure_node_capacity
 from blockhost_backend.config.config_manager import get_settings
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import (
@@ -27,7 +28,6 @@ try:
 except ImportError:
     from blockhost_backend.services.plan_limits import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.provisioning import provision_resource
-from blockhost_backend.services.node_capacity import select_best_node
 from blockhost_backend.services.agent_client import dispatch_task
 
 logger = logging.getLogger(__name__)
@@ -172,6 +172,10 @@ def deploy_template(
                 status_code=402,
                 detail=f"Your plan allows up to {ent['max_ram_mb_per_app']} MB RAM per database. Upgrade to Pro for more.",
             )
+        if payload.cpu_limit > float(ent.get("max_cpu_per_app", 1.0)):
+            raise HTTPException(status_code=402, detail="Your plan does not allow the requested database CPU limit.")
+        if payload.storage_limit_mb > int(ent.get("max_storage_mb_per_app", 5120)):
+            raise HTTPException(status_code=402, detail="Your plan does not allow the requested database storage limit.")
         cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
         if cap_reason:
             raise HTTPException(status_code=402, detail=cap_reason)
@@ -198,13 +202,18 @@ def deploy_template(
                 status_code=402,
                 detail=f"Your plan allows up to {max_cpu} vCPU per app (requested {payload.cpu_limit}). Upgrade to Pro for 2 vCPU.",
             )
+        if payload.storage_limit_mb > int(ent.get("max_storage_mb_per_app", 5120)):
+            raise HTTPException(status_code=402, detail="Your plan does not allow the requested app storage limit.")
         cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
         if cap_reason:
             raise HTTPException(status_code=402, detail=cap_reason)
 
-    node = select_best_node(db, required_ram_mb=payload.ram_limit_mb)
-    if not node:
-        raise HTTPException(status_code=503, detail="No capacity available")
+    node = resolve_deployment_target(user, payload.ram_limit_mb, db, is_database=template.is_database)
+    colocated = existing_project_node(db, project.id)
+    if colocated:
+        ensure_node_capacity(colocated, payload.ram_limit_mb)
+        node = colocated
+    node.allocated_ram_mb += payload.ram_limit_mb
         
     final_name = payload.name or f"{template.name.lower().replace(' ', '-')}-{uuid.uuid4().hex[:6]}"
     

@@ -17,6 +17,8 @@ import secrets
 import tarfile
 import time
 import uuid
+import base64
+import shlex
 from pathlib import Path
 from typing import Any, Optional
 
@@ -67,9 +69,33 @@ def render_vps_bootstrap_command(
     token: str,
     control_plane_url: str,
     script_path: str = "/tmp/install_user_vps.sh",
+    ssh_public_key_path: str | None = None,
 ) -> str:
     """Generates the bash invocation command for install_user_vps.sh."""
-    return f"bash {script_path} --token {token} --control-plane-url {control_plane_url}"
+    command = (
+        f"bash {shlex.quote(script_path)} --token {shlex.quote(token)} "
+        f"--control-plane-url {shlex.quote(control_plane_url)}"
+    )
+    if ssh_public_key_path:
+        command += f" --customer-ssh-public-key-file {ssh_public_key_path}"
+    return command
+
+
+def validate_ssh_public_key(value: str) -> str:
+    """Accept one well-formed OpenSSH public key line; reject options/comments."""
+    parts = value.strip().split()
+    supported = {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}
+    if len(parts) < 2 or parts[0] not in supported or len(value) > 2048:
+        raise ValueError("Provide a valid OpenSSH RSA, Ed25519, or ECDSA public key.")
+    try:
+        decoded = base64.b64decode(parts[1], validate=True)
+    except Exception as exc:
+        raise ValueError("SSH public key data is not valid base64.") from exc
+    encoded_type_len = int.from_bytes(decoded[:4], "big") if len(decoded) >= 4 else 0
+    encoded_type = decoded[4 : 4 + encoded_type_len].decode("ascii", errors="ignore")
+    if encoded_type != parts[0]:
+        raise ValueError("SSH public key type does not match its encoded key data.")
+    return f"{parts[0]} {parts[1]}" + (f" {parts[2]}" if len(parts) > 2 else "")
 
 
 def ssh_bootstrap_node(
@@ -82,6 +108,7 @@ def ssh_bootstrap_node(
     script_file_path: Optional[Path] = None,
     max_connection_retries: int = 5,
     retry_delay_seconds: float = 5.0,
+    customer_ssh_public_key: str | None = None,
 ) -> str:
     """Connects via Paramiko SSH to a newly provisioned VPS and runs install_user_vps.sh."""
     script_path = script_file_path or DEFAULT_SCRIPT_PATH
@@ -145,6 +172,10 @@ def ssh_bootstrap_node(
                 if agent_tar:
                     with sftp.file("/tmp/blockhost_agent.tar.gz", "wb") as remote_tar:
                         remote_tar.write(agent_tar)
+                if customer_ssh_public_key:
+                    with sftp.file("/tmp/blockhost_customer_ssh.pub", "w") as remote_key:
+                        remote_key.write(validate_ssh_public_key(customer_ssh_public_key) + "\n")
+                    sftp.chmod("/tmp/blockhost_customer_ssh.pub", 0o600)
             finally:
                 sftp.close()
         except Exception as exc:
@@ -153,12 +184,17 @@ def ssh_bootstrap_node(
             stdin, _, _ = client.exec_command("cat > /tmp/install_user_vps.sh && chmod 755 /tmp/install_user_vps.sh")
             stdin.write(script_content)
             stdin.channel.shutdown_write()
+            if customer_ssh_public_key:
+                encoded_key = base64.b64encode((customer_ssh_public_key + "\n").encode()).decode("ascii")
+                client.exec_command(
+                    f"printf '%s' '{encoded_key}' | base64 -d > /tmp/blockhost_customer_ssh.pub && chmod 600 /tmp/blockhost_customer_ssh.pub"
+                )
 
         # Unpack agent payload if present and execute bootstrap script
         exec_cmd = (
             "mkdir -p /opt/blockhost && "
             "(test -f /tmp/blockhost_agent.tar.gz && tar -xzf /tmp/blockhost_agent.tar.gz -C /opt/blockhost || true) && "
-            f"{render_vps_bootstrap_command(token=token, control_plane_url=control_plane_url, script_path='/tmp/install_user_vps.sh')}"
+            f"{render_vps_bootstrap_command(token=token, control_plane_url=control_plane_url, script_path='/tmp/install_user_vps.sh', ssh_public_key_path='/tmp/blockhost_customer_ssh.pub' if customer_ssh_public_key else None)}"
         )
 
         logger.info("Running bootstrap command on %s...", host)
@@ -189,12 +225,20 @@ def provision_and_bootstrap_vps(
     max_wait_seconds: float = 300.0,
     control_plane_url: Optional[str] = None,
     provider: Optional[ContaboProvider] = None,
+    customer_ssh_public_key: str | None = None,
 ) -> dict[str, Any]:
     """Orchestrates Contabo VPS creation, IP polling, Paramiko SSH bootstrap, and DB node binding."""
     node_uuid = uuid.UUID(str(node_id)) if not isinstance(node_id, uuid.UUID) else node_id
     node = db.get(Node, node_uuid)
     if not node:
         raise ValueError(f"Node with id {node_id} does not exist in database")
+
+    if customer_ssh_public_key:
+        customer_ssh_public_key = validate_ssh_public_key(customer_ssh_public_key)
+        node.ssh_public_key = customer_ssh_public_key
+        db.commit()
+    elif node.owner_user_id:
+        raise ValueError("Customer-owned VPS provisioning requires an SSH public key.")
 
     # Map plan tier to Contabo product ID
     tier_upper = str(plan_tier).upper().strip()
@@ -263,6 +307,7 @@ def provision_and_bootstrap_vps(
         token=claim_token,
         control_plane_url=cp_url,
         ssh_port=node.ssh_port or 22,
+        customer_ssh_public_key=customer_ssh_public_key,
     )
 
     return {

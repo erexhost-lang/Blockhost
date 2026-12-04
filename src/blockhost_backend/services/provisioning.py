@@ -19,6 +19,7 @@ from blockhost_backend.database.schema import (
     Node,
     Server,
     ServerState,
+    utcnow,
 )
 from blockhost_backend.orchestrator.lifecycle_manager import get_server_lifecycle_orchestrator
 from blockhost_backend.services.node_capacity import select_best_node
@@ -101,7 +102,7 @@ def _wait_for_agent_build(
     """
     import time
 
-    status_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-status"
+    status_url = f"{agent_base_url(node)}/agent/deployments/{deployment.id}/build-status"
     start_poll = time.time()
     max_poll_seconds = getattr(settings, "MAX_BUILD_TIMEOUT_SECONDS", 900)
     poll_interval = 3.0
@@ -121,7 +122,7 @@ def _wait_for_agent_build(
             db.commit()
 
         try:
-            with httpx.Client(timeout=10.0) as client:
+            with httpx.Client(timeout=10.0, trust_env=False, **agent_verify_kwargs()) as client:
                 resp = client.get(
                     status_url,
                     headers=agent_headers(node)
@@ -201,7 +202,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
             if revision:
                 revision.build_logs = "Queued: preparing GitHub source"
                 db.commit()
-            build_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-github"
+            build_url = f"{agent_base_url(node)}/agent/deployments/{deployment.id}/build-github"
             build_payload = {
                 "repo_url": deployment.github_repo_url,
                 "branch": deployment.github_branch,
@@ -213,7 +214,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                 "output_directory": deployment.output_directory,
                 "runtime_version": deployment.runtime_version,
             }
-            with httpx.Client(timeout=10.0) as client:
+            with httpx.Client(timeout=10.0, trust_env=False, **agent_verify_kwargs()) as client:
                 resp = client.post(
                     build_url,
                     headers=agent_headers(node),
@@ -246,7 +247,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
 
             if target_bundle and target_bundle.exists():
                 logger.info("Uploading source bundle for %s to node %s (using %s)", deployment.id, node.id, target_bundle.name)
-                build_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/build-upload"
+                build_url = f"{agent_base_url(node)}/agent/deployments/{deployment.id}/build-upload"
                 build_data = {
                     "deployment_kind": deployment.deployment_kind.value if deployment.deployment_kind else "xania",
                     "internal_port": str(deployment.internal_port),
@@ -257,7 +258,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                     "runtime_version": deployment.runtime_version or "",
                 }
                 with target_bundle.open("rb") as bundle_fh:
-                    with httpx.Client(timeout=60.0) as client:
+                    with httpx.Client(timeout=60.0, trust_env=False, **agent_verify_kwargs()) as client:
                         resp = client.post(
                             build_url,
                             headers=agent_headers(node),
@@ -317,7 +318,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
                 logger.warning("Could not complete pre-deploy DB snapshot check for %s: %s", deployment.id, e)
 
         # Step 2: Make HTTP call to Agent to start container (defer old container removal for blue/green zero-downtime)
-        agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/start"
+        agent_url = f"{agent_base_url(node)}/agent/deployments/{deployment.id}/start"
         
         logger.info("Sending start request to agent at %s for deployment %s", agent_url, deployment.id)
         if revision:
@@ -335,10 +336,11 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
             "storage_limit_mb": getattr(deployment, "storage_limit_mb", 5120),
             "project_id": str(deployment.project_id) if deployment.project_id else None,
             "health_check_path": deployment.health_check_path,
+            "startup_timeout_seconds": deployment.startup_timeout_seconds,
             "cleanup_old": False,  # Blue/green: keep previous container until ingress cutover succeeds
         }
 
-        with httpx.Client(timeout=300.0) as client: # Generous timeout for docker pull
+        with httpx.Client(timeout=300.0, trust_env=False, **agent_verify_kwargs()) as client: # Generous timeout for docker pull
             resp = client.post(
                 agent_url,
                 headers=agent_headers(node),
@@ -352,6 +354,7 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
         deployment.container_id = data.get("container_id")
         deployment.host_port = data.get("host_port")
         deployment.state = DeploymentState.running
+        deployment.last_activity_at = utcnow()
         deployment.error_message = None
         deployment.health_status = HealthStatus.unknown
         deployment.restart_count = 0
@@ -366,13 +369,13 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
 
         # Step 4: Register default and active custom domain routes with Ingress Proxy
         from blockhost_backend.database.schema import CustomDomain, DomainStatus
-        from blockhost_backend.services.ingress import IngressService, ingress_service
+        from blockhost_backend.services.ingress import IngressService, ingress_service, node_ingress_address
         from sqlalchemy import select
         default_domain = IngressService.default_app_domain(str(deployment.id), settings.public_app_base_domain)
         if default_domain and deployment.host_port:
             try:
                 import asyncio
-                asyncio.run(ingress_service.register_route(default_domain, node.ip_address, deployment.host_port))
+                asyncio.run(ingress_service.register_route(default_domain, node_ingress_address(node), deployment.host_port))
             except Exception as e:
                 logger.warning("Failed to register default route for %s: %s", default_domain, e)
         active_domains = db.execute(
@@ -384,14 +387,14 @@ def _provision_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
         for d in active_domains:
             try:
                 import asyncio
-                asyncio.run(ingress_service.register_route(d.domain, node.ip_address, deployment.host_port))
+                asyncio.run(ingress_service.register_route(d.domain, node_ingress_address(node), deployment.host_port))
             except Exception as e:
                 logger.warning("Failed to register dynamic route for domain %s: %s", d.domain, e)
 
         # Step 5: Blue/Green cutover complete — clean up superseded containers on the node
         try:
-            cleanup_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/cleanup-old"
-            with httpx.Client(timeout=15.0) as client:
+            cleanup_url = f"{agent_base_url(node)}/agent/deployments/{deployment.id}/cleanup-old"
+            with httpx.Client(timeout=15.0, trust_env=False, **agent_verify_kwargs()) as client:
                 client.post(
                     cleanup_url,
                     headers=agent_headers(node),
@@ -481,7 +484,7 @@ def _provision_database_instance(db: Session, database_id: uuid.UUID) -> None:
 
         settings = get_settings()
         image, env_vars, mount_path, command = _database_image_and_env(database)
-        agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{database.id}/start"
+        agent_url = f"{agent_base_url(node)}/agent/databases/{database.id}/start"
         payload = {
             "docker_image": image,
             "internal_port": database.internal_port,
@@ -496,7 +499,7 @@ def _provision_database_instance(db: Session, database_id: uuid.UUID) -> None:
             "network_aliases": [database.internal_hostname],
         }
 
-        with httpx.Client(timeout=300.0) as client:
+        with httpx.Client(timeout=300.0, trust_env=False, **agent_verify_kwargs()) as client:
             resp = client.post(
                 agent_url,
                 headers=agent_headers(node),
@@ -558,8 +561,8 @@ def _suspend_app_deployment(db: Session, deployment_id: uuid.UUID) -> None:
             node = db.get(Node, dep.node_id)
             if node and node.ip_address:
                 settings = get_settings()
-                agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{dep.id}/stop"
-                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
+                agent_url = f"{agent_base_url(node)}/agent/deployments/{dep.id}/stop"
+                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0, trust_env=False, **agent_verify_kwargs())
                 logger.info("Successfully dispatched stop to agent node %s for deployment %s", node.id, dep.id)
         except Exception as e:
             logger.error("Failed to stop app deployment %s on agent: %s", dep.id, e)
@@ -577,8 +580,8 @@ def _suspend_database_instance(db: Session, database_id: uuid.UUID) -> None:
             node = db.get(Node, db_instance.node_id)
             if node and node.ip_address:
                 settings = get_settings()
-                agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_instance.id}/stop"
-                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0)
+                agent_url = f"{agent_base_url(node)}/agent/databases/{db_instance.id}/stop"
+                httpx.post(agent_url, headers=agent_headers(node), timeout=10.0, trust_env=False, **agent_verify_kwargs())
                 logger.info("Successfully dispatched stop to agent node %s for database %s", node.id, db_instance.id)
         except Exception as e:
             logger.error("Failed to stop database %s on agent: %s", db_instance.id, e)

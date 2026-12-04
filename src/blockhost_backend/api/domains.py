@@ -266,10 +266,11 @@ async def verify_custom_domain(
     # If the deployment container is currently running and has a node, register route in Caddy immediately
     if deployment.state == DeploymentState.running and deployment.host_port and deployment.node_id:
         node = db.get(Node, deployment.node_id)
-        if node and node.ip_address:
+        if node:
+            from blockhost_backend.services.ingress import node_ingress_address
             registered = await ingress_service.register_route(
                 domain=domain_rec.domain,
-                node_ip=node.ip_address,
+                node_ip=node_ingress_address(node),
                 host_port=deployment.host_port,
             )
             if not registered:

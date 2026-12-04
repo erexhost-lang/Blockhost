@@ -27,6 +27,48 @@ from blockhost_backend.database.db import get_db
 from blockhost_backend.services.health import check_system_health
 from blockhost_backend.services.startup import bootstrap_application_data, bootstrap_database
 
+logger = logging.getLogger(__name__)
+
+
+async def _reconcile_ingress_routes() -> None:
+    """Rebuild Caddy routes from persisted deployment/domain state at startup."""
+    from sqlalchemy import select
+    from blockhost_backend.database.db import SessionLocal
+    from blockhost_backend.database.schema import (
+        AppDeployment, CustomDomain, DeploymentState, DomainStatus,
+    )
+    from blockhost_backend.services.ingress import IngressService, ingress_service
+
+    settings = get_settings()
+    with SessionLocal() as db:
+        running = db.execute(
+            select(AppDeployment).where(
+                AppDeployment.state == DeploymentState.running,
+                AppDeployment.node_id.is_not(None),
+                AppDeployment.host_port.is_not(None),
+            )
+        ).scalars().all()
+        for deployment in running:
+            node = deployment.node
+            if not node:
+                continue
+            domains = db.execute(
+                select(CustomDomain.domain).where(
+                    CustomDomain.deployment_id == deployment.id,
+                    CustomDomain.status == DomainStatus.active,
+                )
+            ).scalars().all()
+            default_domain = IngressService.default_app_domain(
+                str(deployment.id), settings.public_app_base_domain
+            )
+            if default_domain:
+                domains.append(default_domain)
+            for domain in set(domains):
+                from blockhost_backend.services.ingress import node_ingress_address
+                ok = await ingress_service.register_route(domain, node_ingress_address(node), deployment.host_port)
+                if not ok:
+                    logger.error("Could not reconcile ingress route %s for deployment %s", domain, deployment.id)
+
 
 def _reconcile_stuck_deployments() -> None:
     """Reconcile orphaned or stuck deployments upon server startup."""
@@ -58,6 +100,7 @@ async def lifespan(app: FastAPI):
     bootstrap_database()
     bootstrap_application_data()
     _reconcile_stuck_deployments()
+    await _reconcile_ingress_routes()
     yield
 
 
@@ -102,17 +145,18 @@ def create_app() -> FastAPI:
     app.include_router(auth_routes.router)
     app.include_router(admin_routes.router)
     app.include_router(backup_routes.router)
-    app.include_router(server_routes.router)
-    app.include_router(server_commands_routes.router)
-    app.include_router(server_bans_routes.router)
-    app.include_router(server_collaborators_routes.router)
-    app.include_router(versions_routes.router)
-    app.include_router(files_routes.router)
+    if settings.minecraft_enabled:
+        app.include_router(server_routes.router)
+        app.include_router(server_commands_routes.router)
+        app.include_router(server_bans_routes.router)
+        app.include_router(server_collaborators_routes.router)
+        app.include_router(versions_routes.router)
+        app.include_router(files_routes.router)
+        app.include_router(mods_routes.router)
+        app.include_router(software_router)
     app.include_router(nodes_routes.router)
     app.include_router(nodes_routes.v1_router)
     app.include_router(legal_routes.router)
-    app.include_router(mods_routes.router)
-    app.include_router(software_router)
 
     from blockhost_backend.api import domains as domains_routes
     from blockhost_backend.api import internal as internal_routes
@@ -122,6 +166,7 @@ def create_app() -> FastAPI:
     from blockhost_backend.api import databases_backups as databases_backups_routes
     from blockhost_backend.api import projects as projects_routes
     from blockhost_backend.api import volumes as volumes_routes
+    from blockhost_backend.api import customer_vps as customer_vps_routes
     from blockhost_backend.api import templates as templates_routes
 
     app.include_router(deployments_routes.router)
@@ -131,6 +176,8 @@ def create_app() -> FastAPI:
     app.include_router(projects_routes.router)
     app.include_router(domains_routes.router)
     app.include_router(volumes_routes.router)
+    app.include_router(customer_vps_routes.router)
+    app.include_router(customer_vps_routes.legacy_agent_router)
     app.include_router(templates_routes.router)
     app.include_router(internal_routes.router, prefix="/api")
     app.include_router(wake_proxy_routes.router, prefix="/api")

@@ -183,6 +183,8 @@ AGENT_TOKEN = _load_agent_token()
 CONTROL_AGENT_TOKEN = os.environ.get("CONTROL_AGENT_TOKEN", AGENT_TOKEN)
 NODE_NAME = _get_cfg("NODE_NAME", os.environ.get("NODE_NAME", "laptop-worker-1"))
 NODE_PUBLIC_IP = _get_cfg("NODE_PUBLIC_IP", os.environ.get("NODE_PUBLIC_IP", "")).strip()
+WIREGUARD_ADDRESS = _get_cfg("WIREGUARD_ADDRESS", os.environ.get("WIREGUARD_ADDRESS", "")).strip()
+WIREGUARD_PUBLIC_KEY = _get_cfg("WIREGUARD_PUBLIC_KEY", os.environ.get("WIREGUARD_PUBLIC_KEY", "")).strip()
 AGENT_PORT = int(_get_cfg("AGENT_PORT", os.environ.get("AGENT_PORT", "9000")))
 SERVERS_ROOT_DIR = Path(
     os.environ.get("SERVERS_ROOT_DIR", f"./agent_storage/{NODE_NAME}")
@@ -387,12 +389,13 @@ class DeploymentStartPayload(BaseModel):
     internal_port: int
     env_vars: dict[str, str] = {}
     volume_path: str | None = None
-    volume_mount_path: str = "/data"
+    volume_mount_path: str | None = None
     ram_limit_mb: int = 512
     cpu_limit: float = 1.0
     storage_limit_mb: int = 5120
     project_id: str | None = None
     health_check_path: str | None = None
+    startup_timeout_seconds: int = 120
     command: list[str] | str | None = None
     network_aliases: list[str] | None = None
     cleanup_old: bool = True
@@ -2123,6 +2126,27 @@ def start_deployment(
             raise HTTPException(status_code=403, detail="Path traversal detected")
         dep_dir.mkdir(parents=True, exist_ok=True)
         safe_volume_path = str(dep_dir)
+        if (
+            payload.volume_mount_path == "/data"
+            and payload.env_vars.get("BLOCKHOST_SQLITE_PATH") == "/data/db.sqlite3"
+        ):
+            # Seed Studio's per-app SQLite database on first publish. The
+            # deployment directory is persistent across app container rebuilds.
+            sqlite_file = dep_dir / "db.sqlite3"
+            if not sqlite_file.exists():
+                import sqlite3
+                with sqlite3.connect(sqlite_file):
+                    pass
+                sqlite_file.chmod(0o660)
+            # App containers run as uid/gid 1000 and need to write SQLite WAL
+            # and journal files in the mounted directory.
+            try:
+                import os
+                os.chown(dep_dir, 1000, 1000)
+                os.chown(sqlite_file, 1000, 1000)
+                dep_dir.chmod(0o770)
+            except PermissionError:
+                logger.warning("Could not set SQLite volume ownership for deployment %s", deployment_id)
         
     try:
         result = docker_runtime.start_deployment(
@@ -2137,6 +2161,7 @@ def start_deployment(
             storage_limit_mb=payload.storage_limit_mb,
             project_id=payload.project_id,
             health_check_path=payload.health_check_path,
+            startup_timeout_seconds=payload.startup_timeout_seconds,
             command=payload.command,
             network_aliases=payload.network_aliases,
             cleanup_old=payload.cleanup_old,
@@ -2149,6 +2174,158 @@ def start_deployment(
         }
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/agent/customer-vps/ssh-key")
+def update_customer_ssh_key(payload: dict, _token: str = Depends(verify_token)) -> Any:
+    """Install an owner-supplied public key for root access to their VPS."""
+    import base64
+    import struct
+    key = str(payload.get("public_key", "")).strip()
+    if len(key) > 2048 or "\n" in key or "\r" in key:
+        raise HTTPException(status_code=400, detail="Invalid SSH public key")
+    parts = key.split()
+    if len(parts) < 2 or parts[0] not in {"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"}:
+        raise HTTPException(status_code=400, detail="Unsupported SSH public key")
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+        key_type_len = struct.unpack(">I", blob[:4])[0]
+        embedded_type = blob[4:4 + key_type_len].decode("ascii")
+        if embedded_type != parts[0] or len(blob) < key_type_len + 8:
+            raise ValueError("malformed key blob")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid SSH public key encoding") from exc
+
+    ssh_dir = Path("/root/.ssh")
+    auth_file = ssh_dir / "authorized_keys"
+    try:
+        ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ssh_dir.chmod(0o700)
+        if auth_file.is_symlink():
+            raise OSError("authorized_keys cannot be a symbolic link")
+        existing = auth_file.read_text(encoding="utf-8", errors="ignore") if auth_file.exists() else ""
+        normalized = " ".join(parts[:2])
+        if any(" ".join(line.split()[:2]) == normalized for line in existing.splitlines() if line.strip()):
+            return {"status": "unchanged"}
+        fd, temp_name = tempfile.mkstemp(prefix=".authorized_keys-", dir=str(ssh_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(existing.rstrip("\n") + ("\n" if existing.strip() else "") + key + "\n")
+                out.flush()
+                os.fsync(out.fileno())
+            os.chmod(temp_name, 0o600)
+            os.replace(temp_name, auth_file)
+            auth_file.chmod(0o600)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+        return {"status": "updated"}
+    except OSError as exc:
+        logger.error("Could not update customer SSH key: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Could not update VPS SSH key")
+
+
+def _studio_sqlite_file(deployment_id: str) -> Path:
+    _validate_server_id(deployment_id)
+    root = DEPLOYMENTS_ROOT_DIR.resolve()
+    dep_dir = (root / deployment_id).resolve()
+    if not dep_dir.is_relative_to(root):
+        raise HTTPException(status_code=403, detail="Invalid deployment path")
+    db_file = dep_dir / "db.sqlite3"
+    if db_file.is_symlink() or not db_file.resolve().is_relative_to(dep_dir):
+        raise HTTPException(status_code=403, detail="Invalid SQLite database path")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(db_file) + suffix)
+        if sidecar.is_symlink() or not sidecar.resolve().is_relative_to(dep_dir):
+            raise HTTPException(status_code=403, detail="Invalid SQLite sidecar path")
+    if not db_file.is_file():
+        raise HTTPException(status_code=404, detail="Studio SQLite database not found")
+    return db_file
+
+
+@app.get("/agent/deployments/{deployment_id}/sqlite/info")
+def studio_sqlite_info(deployment_id: str, _token: str = Depends(verify_token)) -> Any:
+    """Return metadata for a Studio app's persistent SQLite database."""
+    db_file = _studio_sqlite_file(deployment_id)
+    import sqlite3
+    try:
+        with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True) as conn:
+            tables = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+        return {"dialect": "sqlite", "display_target": "Published app SQLite", "is_connected": True, "table_count": tables}
+    except sqlite3.Error:
+        raise HTTPException(status_code=500, detail="Could not inspect app database")
+
+
+@app.get("/agent/deployments/{deployment_id}/sqlite/tables")
+def studio_sqlite_tables(deployment_id: str, _token: str = Depends(verify_token)) -> Any:
+    db_file = _studio_sqlite_file(deployment_id)
+    import sqlite3
+    try:
+        with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True) as conn:
+            names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+            tables = []
+            for name in names:
+                escaped = name.replace('"', '""')
+                cols = conn.execute(f'PRAGMA table_info("{escaped}")').fetchall()
+                count = conn.execute(f'SELECT COUNT(*) FROM "{escaped}"').fetchone()[0]
+                tables.append({"name": name, "columns": [{"name": c[1], "type": c[2], "nullable": not bool(c[3]), "primary_key": bool(c[5])} for c in cols], "row_count": count})
+        return {"tables": tables, "dialect": "sqlite"}
+    except sqlite3.Error:
+        raise HTTPException(status_code=500, detail="Could not inspect app database")
+
+
+@app.get("/agent/deployments/{deployment_id}/sqlite/tables/{table_name}")
+def studio_sqlite_table_data(deployment_id: str, table_name: str, limit: int = 50, offset: int = 0, _token: str = Depends(verify_token)) -> Any:
+    db_file = _studio_sqlite_file(deployment_id)
+    import sqlite3
+    limit, offset = min(max(limit, 1), 200), max(offset, 0)
+    try:
+        with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? AND name NOT LIKE 'sqlite_%'", (table_name,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="Table not found")
+            escaped = table_name.replace('"', '""')
+            columns = [r[1] for r in conn.execute(f'PRAGMA table_info("{escaped}")')]
+            total = conn.execute(f'SELECT COUNT(*) FROM "{escaped}"').fetchone()[0]
+            rows = [dict(r) for r in conn.execute(f'SELECT * FROM "{escaped}" LIMIT ? OFFSET ?', (limit, offset))]
+        return {"table": table_name, "columns": columns, "rows": rows, "total": total, "limit": limit, "offset": offset}
+    except sqlite3.Error:
+        raise HTTPException(status_code=500, detail="Could not read app database")
+
+
+@app.post("/agent/deployments/{deployment_id}/sqlite/query")
+def studio_sqlite_query(deployment_id: str, payload: dict, _token: str = Depends(verify_token)) -> Any:
+    sql = str(payload.get("query", "")).strip()
+    if not sql or len(sql) > 10000:
+        raise HTTPException(status_code=400, detail="SQL query is empty or too long")
+    db_file = _studio_sqlite_file(deployment_id)
+    import sqlite3
+    try:
+        with sqlite3.connect(db_file, timeout=5) as conn:
+            conn.row_factory = sqlite3.Row
+            try:
+                storage_limit_mb = max(1, min(int(payload.get("storage_limit_mb", 128)), 128))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid SQLite storage limit")
+            page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+            max_pages = max(1, (storage_limit_mb * 1024 * 1024) // page_size)
+            conn.execute(f"PRAGMA max_page_count={max_pages}")
+            conn.execute("PRAGMA wal_autocheckpoint=1000")
+            def authorize(action, arg1, arg2, database, source):
+                if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA, sqlite3.SQLITE_CREATE_VTABLE):
+                    return sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_FUNCTION and str(arg2 or "").lower() in {"load_extension", "writefile", "readfile"}:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            conn.set_authorizer(authorize)
+            cur = conn.execute(sql)  # sqlite execute rejects multiple statements
+            if cur.description:
+                return {"type": "query", "columns": [x[0] for x in cur.description], "rows": [dict(r) for r in cur.fetchmany(500)]}
+            conn.commit()
+            return {"type": "mutation", "rows_affected": cur.rowcount}
+    except sqlite3.Error:
+        raise HTTPException(status_code=400, detail="SQLite query failed")
 
 
 @app.post("/agent/deployments/{deployment_id}/cleanup-old")
@@ -2749,6 +2926,7 @@ async def heartbeat_task() -> None:
                             "name": NODE_NAME,
                             "agent_port": AGENT_PORT,
                             **({"ip_address": NODE_PUBLIC_IP} if NODE_PUBLIC_IP else {}),
+                            **({"wireguard_address": WIREGUARD_ADDRESS, "wireguard_public_key": WIREGUARD_PUBLIC_KEY} if WIREGUARD_ADDRESS and WIREGUARD_PUBLIC_KEY else {}),
                         },
                     })
                 )
@@ -2833,6 +3011,7 @@ async def _ensure_self_registered() -> None:
         "cpu_cores": cpu_cores,
         "agent_port": AGENT_PORT,
         "node_name": NODE_NAME,
+        **({"wireguard_address": WIREGUARD_ADDRESS, "wireguard_public_key": WIREGUARD_PUBLIC_KEY} if WIREGUARD_ADDRESS and WIREGUARD_PUBLIC_KEY else {}),
     }
 
     try:
@@ -2943,7 +3122,7 @@ if __name__ == "__main__":
     tls_key = os.environ.get("AGENT_TLS_KEY", "").strip()
     uvicorn.run(
         app,
-        host="0.0.0.0",
+        host=os.environ.get("AGENT_BIND_IP", "0.0.0.0"),
         port=AGENT_PORT,
         ssl_certfile=tls_cert or None,
         ssl_keyfile=tls_key or None,

@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     log_format: str = "text"
 
     minecraft_public_host: str = ""
+    # Minecraft API routes and workers stay present in code but are not served
+    # unless an operator deliberately enables the product again.
+    minecraft_enabled: bool = False
     minecraft_port: int = 19132
     public_api_url: str = ""
     public_web_url: str = "https://blockhost.io"

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import docker
+import pytest
 
 from blockhost_backend.api.deployments import CreateDeploymentRequest, _convert_source_zip_to_tar
 from blockhost_backend.database.schema import SourceType
@@ -35,6 +36,29 @@ def test_upload_request_valid_without_docker_image():
     )
     assert req.source_type == SourceType.upload
     assert req.docker_image is None
+
+
+def test_upload_request_accepts_encrypted_env_and_explicit_persistent_storage():
+    req = CreateDeploymentRequest(
+        name="studio-app",
+        source_type=SourceType.upload,
+        ram_limit_mb=512,
+        cpu_limit=0.5,
+        persistent_storage=True,
+        storage_limit_mb=128,
+        env_vars={"BLOCKHOST_SQLITE_PATH": "/data/db.sqlite3"},
+    )
+    assert req.persistent_storage is True
+    assert req.storage_limit_mb == 128
+    assert req.env_vars["BLOCKHOST_SQLITE_PATH"] == "/data/db.sqlite3"
+
+    with pytest.raises(ValueError):
+        CreateDeploymentRequest(
+            name="bad-env",
+            source_type=SourceType.upload,
+            ram_limit_mb=512,
+            env_vars={"NOT VALID": "secret"},
+        )
 
 
 def test_zip_source_is_converted_and_rejects_path_traversal():

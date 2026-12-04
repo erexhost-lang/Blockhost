@@ -488,7 +488,7 @@ def admin_force_stop_deployment(
         raise HTTPException(status_code=400, detail="Node not found")
         
     settings = get_settings()
-    agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/deployments/{deployment.id}/stop"
+    agent_url = f"{agent_base_url(node)}/agent/deployments/{deployment.id}/stop"
     
     try:
         with httpx.Client(timeout=10.0) as client:

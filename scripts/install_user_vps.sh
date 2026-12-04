@@ -13,6 +13,7 @@ set -euo pipefail
 
 TOKEN=""
 CONTROL_PLANE_URL=""
+CUSTOMER_SSH_PUBLIC_KEY_FILE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -32,6 +33,14 @@ while [[ $# -gt 0 ]]; do
             CONTROL_PLANE_URL="${1#*=}"
             shift 1
             ;;
+        --customer-ssh-public-key-file)
+            CUSTOMER_SSH_PUBLIC_KEY_FILE="$2"
+            shift 2
+            ;;
+        --customer-ssh-public-key-file=*)
+            CUSTOMER_SSH_PUBLIC_KEY_FILE="${1#*=}"
+            shift 1
+            ;;
         *)
             echo "Unknown argument: $1"
             exit 1
@@ -48,6 +57,7 @@ if [ -z "$CONTROL_PLANE_URL" ]; then
 fi
 
 echo "================================================================="
+
 echo " BlockHost Dedicated VPS Setup"
 echo " Control Plane URL: ${CONTROL_PLANE_URL}"
 echo "================================================================="
@@ -119,6 +129,29 @@ EOF
     chmod +x /etc/update-motd.d/99-blockhost-banner
 fi
 
+# --- 4b. Install customer SSH access and disable password login ---
+echo "[4/5] Installing the customer's SSH key and disabling password login..."
+if [ -n "$CUSTOMER_SSH_PUBLIC_KEY_FILE" ] && [ -s "$CUSTOMER_SSH_PUBLIC_KEY_FILE" ]; then
+    install -d -m 700 /root/.ssh
+    touch /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    if ! grep -Fqx "$(cat "$CUSTOMER_SSH_PUBLIC_KEY_FILE")" /root/.ssh/authorized_keys; then
+        cat "$CUSTOMER_SSH_PUBLIC_KEY_FILE" >> /root/.ssh/authorized_keys
+    fi
+    cat > /etc/ssh/sshd_config.d/90-blockhost-key-only.conf <<'SSH'
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PubkeyAuthentication yes
+SSH
+    sshd -t
+    systemctl restart ssh || systemctl restart sshd
+    rm -f "$CUSTOMER_SSH_PUBLIC_KEY_FILE"
+else
+    echo "No customer key supplied; leaving SSH authentication policy unchanged for this non-customer node."
+fi
+
 # --- 5. Configure BlockHost Agent environment & systemd service ---
 echo "[5/5] Configuring /etc/blockhost/agent.env and systemd service..."
 mkdir -p /etc/blockhost
@@ -129,6 +162,7 @@ TOKEN=${TOKEN}
 CONTROL_PLANE_URL=${CONTROL_PLANE_URL}
 AGENT_PORT=9000
 NODE_PUBLIC_IP=$(curl -s https://api.ipify.org || echo "")
+AGENT_BIND_IP=${AGENT_BIND_IP:-127.0.0.1}
 EOF
 chmod 600 /etc/blockhost/agent.env
 
@@ -146,7 +180,7 @@ User=root
 WorkingDirectory=/opt/blockhost
 EnvironmentFile=-/etc/blockhost/agent.env
 
-ExecStart=/opt/blockhost/.venv/bin/python3 -m uvicorn blockhost_agent.agent:app --host 0.0.0.0 --port 9000 --workers 1
+ExecStart=/bin/sh -c 'exec /opt/blockhost/.venv/bin/python3 -m uvicorn blockhost_agent.agent:app --host "$${AGENT_BIND_IP:-0.0.0.0}" --port 9000 --workers 1'
 
 # Reliability & OOM Protection:
 # OOMScoreAdjust=-900 ensures user SSH activity / greedy user containers

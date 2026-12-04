@@ -26,14 +26,26 @@ CADDY_ADMIN_URL = os.getenv("CADDY_ADMIN_URL", "http://localhost:2019")
 INGRESS_HOST = os.getenv("INGRESS_TARGET_HOST", "ingress.blockhost.sryze.cc")
 
 
+def node_ingress_address(node) -> str | None:
+    """Select the node overlay address, failing closed when private ingress is required."""
+    required = os.getenv("REQUIRE_PRIVATE_NODE_INGRESS", "false").lower() in {"1", "true", "yes"}
+    private_address = getattr(node, "wireguard_address", None)
+    if required:
+        return private_address
+    return private_address or getattr(node, "ip_address", None)
+
+
 class IngressService:
     """Manages dynamic reverse proxy rules with Caddy's REST API."""
 
     def __init__(self, admin_url: str = CADDY_ADMIN_URL) -> None:
         self.admin_url = admin_url.rstrip("/")
 
-    async def register_route(self, domain: str, node_ip: str, host_port: int) -> bool:
+    async def register_route(self, domain: str, node_ip: str | None, host_port: int) -> bool:
         """Register a dynamic HTTP reverse proxy route in Caddy for domain -> node_ip:host_port."""
+        if not node_ip:
+            logger.error("Refusing to register %s without a reachable private node address", domain)
+            return False
         upstream = f"{node_ip}:{host_port}"
         logger.info("Registering Caddy route for domain %s -> %s", domain, upstream)
 
@@ -80,6 +92,26 @@ class IngressService:
                     resp = await client.post(url, json=route_payload)
 
                 if resp.status_code in (200, 201):
+                    # Explicit, idempotent automation policy makes dynamic
+                    # hosts eligible for managed ACME certificates.
+                    tls_url = f"{self.admin_url}/config/apps/tls/automation/policies"
+                    current = await client.get(tls_url)
+                    if current.status_code == 200:
+                        policies = current.json()
+                        configured = any(domain in (item.get("subjects") or []) for item in policies if isinstance(item, dict))
+                    elif current.status_code == 404:
+                        configured = False
+                    else:
+                        logger.error("Could not inspect Caddy TLS policies for %s (status %s)", domain, current.status_code)
+                        return False
+                    if not configured:
+                        tls_resp = await client.post(
+                            tls_url,
+                            json={"subjects": [domain], "issuers": [{"module": "acme"}]},
+                        )
+                        if tls_resp.status_code not in (200, 201, 204):
+                            logger.error("Caddy rejected TLS automation policy for %s: %s", domain, tls_resp.status_code)
+                            return False
                     logger.info("Successfully registered Caddy route for %s", domain)
                     return True
                 logger.warning(
@@ -113,6 +145,14 @@ class IngressService:
                     "routes": [
                         {
                             "handle": [
+                                {
+                                    "handler": "headers",
+                                    "request": {
+                                        "set": {
+                                            "X-BlockHost-Original-URI": ["{http.request.uri}"]
+                                        }
+                                    }
+                                },
                                 # Rewrite the URI so the control plane knows it's the wake proxy
                                 {
                                     "handler": "rewrite",

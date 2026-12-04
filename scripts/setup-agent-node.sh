@@ -21,6 +21,7 @@ TOKEN=""
 CONTROL_PLANE_URL="http://localhost:8000"
 NODE_NAME="node-worker-1"
 AGENT_PORT=9000
+AGENT_BIND_IP="127.0.0.1"
 OVERRIDE_NETWORK=""
 MODE="auto" # "auto", "container", or "vps"
 IMAGE_NAME="blockhost-pro:latest"
@@ -53,6 +54,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --port|-p)
             AGENT_PORT="$2"
+            shift 2
+            ;;
+        --agent-bind-ip)
+            AGENT_BIND_IP="$2"
             shift 2
             ;;
         --network)
@@ -151,7 +156,7 @@ if [ "$MODE" = "container" ]; then
         --name "${NODE_NAME}" \
         --restart unless-stopped \
         ${NET_ARGS} \
-        -p "${AGENT_PORT}:${AGENT_PORT}" \
+        -p "${AGENT_BIND_IP}:${AGENT_PORT}:${AGENT_PORT}" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v "${STORAGE_DIR}:/app/agent_storage" \
         -e TOKEN="${TOKEN}" \
@@ -162,6 +167,7 @@ if [ "$MODE" = "container" ]; then
         -e CONTROLLER_WS_URL="${CONTROL_PLANE_URL}/api/nodes/ws" \
         -e NODE_NAME="${NODE_NAME}" \
         -e AGENT_PORT="${AGENT_PORT}" \
+        -e AGENT_BIND_IP="${AGENT_BIND_IP}" \
         -e NODE_PUBLIC_IP="${NODE_IP_PARAM}" \
         "${IMAGE_NAME}" \
         uvicorn blockhost_agent.agent:app --host 0.0.0.0 --port "${AGENT_PORT}"
@@ -210,6 +216,7 @@ REGISTRATION_TOKEN=${TOKEN}
 CONTROL_PLANE_URL=${CONTROL_PLANE_URL}
 NODE_NAME=${NODE_NAME}
 AGENT_PORT=${AGENT_PORT}
+AGENT_BIND_IP=${AGENT_BIND_IP}
 PRODUCTION_MODE=true
 NODE_PUBLIC_IP=$(curl -s https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
 EOF
@@ -227,7 +234,7 @@ User=root
 WorkingDirectory=/opt/blockhost
 EnvironmentFile=-/etc/blockhost/agent.env
 
-ExecStart=/opt/blockhost/.venv/bin/python3 -m uvicorn blockhost_agent.agent:app --host 0.0.0.0 --port 9000 --workers 1
+ExecStart=/bin/sh -c 'exec /opt/blockhost/.venv/bin/python3 -m uvicorn blockhost_agent.agent:app --host "$${AGENT_BIND_IP}" --port ${AGENT_PORT} --workers 1'
 
 Restart=always
 RestartSec=5

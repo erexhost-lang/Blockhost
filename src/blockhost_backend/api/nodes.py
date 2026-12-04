@@ -1,7 +1,9 @@
 import hashlib
+import ipaddress
 import json
 import logging
 import secrets
+import re
 import threading
 import time
 import uuid
@@ -67,6 +69,8 @@ class RegisterNodeRequest(BaseModel):
     name: str | None = None
     ip_address: str | None = None
     node_name: str | None = None
+    wireguard_address: str | None = None
+    wireguard_public_key: str | None = None
 
 
 class HeartbeatRequest(BaseModel):
@@ -108,6 +112,21 @@ def _resolve_node_ip(register_data: dict, websocket: WebSocket) -> str:
     if websocket.client and websocket.client.host:
         return websocket.client.host
     return "127.0.0.1"
+
+
+def _validate_wireguard_identity(address: str | None, public_key: str | None) -> tuple[str | None, str | None]:
+    if not address and not public_key:
+        return None, None
+    try:
+        parsed = ipaddress.ip_address(address or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid WireGuard private address") from exc
+    if not (parsed.is_private and not parsed.is_loopback and not parsed.is_link_local):
+        raise HTTPException(status_code=400, detail="WireGuard address must be a private unicast IP")
+    key = (public_key or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9+/]{43}=", key):
+        raise HTTPException(status_code=400, detail="Invalid WireGuard public key")
+    return str(parsed), key
 
 
 @router.websocket("/ws")
@@ -562,6 +581,8 @@ def register_node(
         if not node:
             raise HTTPException(status_code=401, detail="Invalid or expired registration token")
 
+        wg_address, wg_key = _validate_wireguard_identity(payload.wireguard_address, payload.wireguard_public_key)
+
         ip = payload.public_ipv4 or payload.ip_address
         if not ip and request.client and request.client.host:
             ip = request.client.host
@@ -569,6 +590,12 @@ def register_node(
 
         node.public_ipv4 = ip
         node.ip_address = ip
+        if wg_address and wg_key:
+            conflict = db.execute(select(Node).where(Node.wireguard_address == wg_address, Node.id != node.id)).scalars().first()
+            if conflict:
+                raise HTTPException(status_code=409, detail="WireGuard address is already assigned")
+            node.wireguard_address = wg_address
+            node.wireguard_public_key = wg_key
         if payload.total_ram_mb is not None and payload.total_ram_mb > 0:
             node.total_ram_mb = payload.total_ram_mb
         if payload.cpu_cores is not None and payload.cpu_cores > 0:
@@ -609,6 +636,7 @@ def register_node(
             "node_type": node.node_type.value,
             "owner_user_id": str(node.owner_user_id) if node.owner_user_id else None,
             "public_ipv4": node.public_ipv4,
+            "wireguard_address": node.wireguard_address,
             "total_ram_mb": node.total_ram_mb,
             "cpu_cores": node.cpu_cores,
         }

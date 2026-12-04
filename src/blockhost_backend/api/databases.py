@@ -3,13 +3,16 @@ import uuid
 import secrets
 from datetime import datetime, timezone
 from typing import List
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from blockhost_backend.api.deps import get_current_user, api_rate_limit
+from blockhost_backend.services.audit import record_audit
 from blockhost_backend.database.db import get_db
 from blockhost_backend.database.schema import (
     BillingSubscription,
@@ -28,7 +31,7 @@ try:
 except ImportError:
     from blockhost_backend.services.plan_limits import check_spend_cap, get_entitlements, usage_hard_cap_hit
 from blockhost_backend.services.node_capacity import select_best_node
-from blockhost_backend.api.deployments import resolve_deployment_target
+from blockhost_backend.api.deployments import resolve_deployment_target, existing_project_node, ensure_node_capacity
 from blockhost_backend.services.provisioning import provision_resource
 from blockhost_backend.services.agent_client import (
     agent_base_url,
@@ -49,6 +52,7 @@ class CreateDatabaseRequest(BaseModel):
     cpu_limit: float = Field(0.5, ge=0.1)
     storage_limit_mb: int = Field(1024, ge=512)
     project_id: uuid.UUID
+    password: str | None = Field(None, min_length=8, max_length=128)
 
 class DatabaseOut(BaseModel):
     model_config = {"from_attributes": True}
@@ -69,11 +73,6 @@ class DatabaseOut(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-class DatabaseCreateOut(DatabaseOut):
-    db_password: str
-    connection_url: str
-
-
 def _connection_scheme(engine: DatabaseEngine) -> str:
     if engine == DatabaseEngine.postgresql:
         return "postgresql"
@@ -88,23 +87,16 @@ def _build_connection_url(
     port: int,
     db_name: str,
 ) -> str:
-    pwd = password or ""
+    pwd = quote(password or "", safe="")
+    encoded_user = quote(username, safe="")
+    encoded_db = quote(db_name, safe="")
     if engine == DatabaseEngine.redis:
         # Standard Redis production URI format: redis://default:<password>@<host>:<port>/0
         # Redis uses numeric database index (0-15) and authenticates with default user.
         return f"redis://default:{pwd}@{hostname}:{port}/0"
     scheme = _connection_scheme(engine)
-    return f"{scheme}://{username}:{pwd}@{hostname}:{port}/{db_name}"
+    return f"{scheme}://{encoded_user}:{pwd}@{hostname}:{port}/{encoded_db}"
 
-
-def _database_create_response(
-    db_instance: DatabaseInstance,
-    password: str,
-    connection_url: str,
-) -> DatabaseCreateOut:
-    data = DatabaseOut.model_validate(db_instance).model_dump()
-    data.update({"db_password": password, "connection_url": connection_url})
-    return DatabaseCreateOut.model_validate(data)
 
 def _generate_password(length: int = 16) -> str:
     alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
@@ -123,7 +115,7 @@ def list_databases(user: User = Depends(get_current_user), db: Session = Depends
     ).scalars().all()
     return databases
 
-@router.post("", response_model=DatabaseCreateOut, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=DatabaseOut, status_code=status.HTTP_201_CREATED)
 def create_database(
     payload: CreateDatabaseRequest,
     background_tasks: BackgroundTasks,
@@ -157,6 +149,17 @@ def create_database(
                 status_code=402,
                 detail=f"Your plan allows up to {ent['max_ram_mb_per_app']} MB RAM per database. Upgrade to Pro for more.",
             )
+        if payload.cpu_limit > float(ent.get("max_cpu_per_app", 1.0)):
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {ent['max_cpu_per_app']} vCPU per database.",
+            )
+        max_storage = int(ent.get("max_storage_mb_per_app", 5120))
+        if payload.storage_limit_mb > max_storage:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Your plan allows up to {max_storage} MB storage per database.",
+            )
         cap_reason = usage_hard_cap_hit(db, user.id) or check_spend_cap(db, user.id)
         if cap_reason:
             raise HTTPException(status_code=402, detail=cap_reason)
@@ -174,11 +177,15 @@ def create_database(
             )
 
     node = resolve_deployment_target(user, payload.ram_limit_mb, db, is_database=True)
+    colocated = existing_project_node(db, project.id)
+    if colocated:
+        ensure_node_capacity(colocated, payload.ram_limit_mb)
+        node = colocated
     node.allocated_ram_mb += payload.ram_limit_mb
 
     db_id = uuid.uuid4()
     
-    password = _generate_password(16)
+    password = payload.password or _generate_password(24)
     if payload.engine == DatabaseEngine.redis:
         internal_port = 6379
         db_username = "default"
@@ -218,16 +225,7 @@ def create_database(
 
     dispatch_task("blockhost_backend.worker.tasks.provision_resource", "database_instance", str(db_instance.id))
 
-    connection_url = _build_connection_url(
-        payload.engine,
-        db_username,
-        password,
-        internal_hostname,
-        internal_port,
-        db_name,
-    )
-    
-    return _database_create_response(db_instance, password, connection_url)
+    return db_instance
 
 @router.get("/{database_id}", response_model=DatabaseOut)
 def get_database(
@@ -238,13 +236,20 @@ def get_database(
     return _get_database(db, database_id, user)
 
 
-@router.get("/{database_id}/credentials")
+@router.post("/{database_id}/credentials/reveal")
+@router.get("/{database_id}/credentials")  # backward-compatible explicit reveal
 def get_database_credentials(
     database_id: uuid.UUID,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     database = _get_database(db, database_id, user)
+    record_audit(
+        db, actor=user, action="database.credentials.reveal", resource_type="database_instance",
+        resource_id=str(database.id), meta={"engine": database.engine.value}, request=request,
+    )
+    db.commit()
     connection_url = _build_connection_url(
         database.engine,
         database.db_username,
@@ -253,7 +258,10 @@ def get_database_credentials(
         database.internal_port,
         database.db_name,
     )
-    return {"db_password": database.db_password, "connection_url": connection_url}
+    return JSONResponse(
+        {"db_password": database.db_password, "connection_url": connection_url},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/{database_id}/start", response_model=DatabaseOut)

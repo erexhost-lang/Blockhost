@@ -62,7 +62,7 @@ def trigger_backup(db_id: uuid.UUID, db: Session = Depends(get_db), user: User =
     timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     s3_key = f"{_get_s3_prefix(db_id)}{timestamp}.backup"
     
-    agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_id}/backup"
+    agent_url = f"{agent_base_url(node)}/agent/databases/{db_id}/backup"
     
     payload = {
         "engine": db_instance.engine.value,
@@ -108,7 +108,7 @@ def restore_backup(db_id: uuid.UUID, backup_id: str, db: Session = Depends(get_d
     settings = get_settings()
     s3_key = f"{_get_s3_prefix(db_id)}{backup_id}"
     
-    agent_url = f"http://{node.ip_address}:{node.agent_port}/agent/databases/{db_id}/restore"
+    agent_url = f"{agent_base_url(node)}/agent/databases/{db_id}/restore"
     
     payload = {
         "engine": db_instance.engine.value,
